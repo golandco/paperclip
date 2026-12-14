@@ -88,7 +88,7 @@
     "@paperclipai/shared": "workspace:*",
     "@paperclipai/skills-catalog": "workspace:*",
     "@photon-ai/advanced-imessage": "2.2.0",
-    "@vercel/connect": "2.3.3",
+    "@vercel/connect": "3.0.0",
     "acorn": "8.18.0",
     "acpx": "0.22.0",
     "ai": "7.0.130",
