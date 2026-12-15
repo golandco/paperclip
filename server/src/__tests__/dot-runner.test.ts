@@ -1,3 +1,4 @@
+import { registerLocalRuntimeApiServer } from "../runtime-api.js";
 import { applyPendingMigrations } from "@paperclipai/db";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { createGrokRoutineDispatcher } from "../services/grok-bot/dispatcher.js";
@@ -1036,6 +1037,56 @@ describe("durable Dot Runner integration", () => {
       await expect(createDotRunnerMcpTools(db).callTool(f.principal, "paperclip_dot_accept", { assignmentId: assignment.id, requestId: randomUUID() })).rejects.toThrow("revoked");
     } finally { await f.events.unsubscribe(f.principal, f.subscription); await f.events.stop(); }
   }, 30000);
+
+  it("fences a cancelled Dot offer before claiming a fresh queued task", async () => {
+    const f = await fixture();
+    const hb = heartbeatService(db);
+    const old = await offeredWork(f);
+    await db.update(companies).set({ defaultResponsibleUserId: f.userId }).where(eq(companies.id, f.company.id));
+    await db.update(agents).set({ runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true, maxConcurrentRuns: 1 } } }).where(eq(agents.id, f.agent.id));
+    await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() }).where(eq(heartbeatRuns.id, old.run.id));
+    await db.update(dotRunnerAssignments).set({ acceptBy: new Date(Date.now() - 60_000) }).where(eq(dotRunnerAssignments.id, old.assignment.id));
+    const [task] = await db.insert(issues).values({ companyId: f.company.id, title: "Next work after stopped offer",
+      status: "todo", assigneeAgentId: f.agent.id, responsibleUserId: f.userId }).returning();
+    const listener = createServer();
+    registerLocalRuntimeApiServer(listener);
+    setupRunnerPrpWebSocketServer(listener);
+    await new Promise<void>(resolve => listener.listen(0, "127.0.0.1", resolve));
+    let nextRunId: string | null = null;
+    try {
+      const queued = await hb.wakeup(f.agent.id, { source: "assignment", triggerDetail: "system",
+        reason: "issue_assigned", payload: { issueId: task!.id }, requestedByActorType: "user", requestedByActorId: f.userId,
+        contextSnapshot: { issueId: task!.id, wakeReason: "issue_assigned" } });
+      expect(queued?.id).toBeTruthy();
+      nextRunId = queued!.id;
+      await hb.resumeQueuedRuns();
+      await vi.waitFor(async () => {
+        expect((await db.select().from(dotRunnerAssignments).where(eq(dotRunnerAssignments.id, old.assignment.id)))[0]?.status).toBe("fenced");
+      }, { timeout: 5000 });
+      await vi.waitFor(async () => {
+        const offers = await db.select().from(dotRunnerAssignments).where(eq(dotRunnerAssignments.runId, nextRunId!));
+        expect(offers.map(offer => offer.status)).toEqual(["offered"]);
+      }, { timeout: 25000 });
+      await f.events.tick();
+      const offeredItems = (await f.broker.mailbox(f.principal)).items.filter(item => item.kind === "assignment" && item.references.runId === nextRunId);
+      expect(offeredItems).toHaveLength(1);
+      const fences = (await f.broker.mailbox(f.principal)).items.filter(item => item.assignmentId === old.assignment.id && item.kind === "authority_revoked");
+      expect(fences).toHaveLength(1);
+      expect(fences[0]?.references).toMatchObject({ runId: old.run.id, externalStopConfirmed: false });
+    } catch (error) {
+      if (nextRunId) {
+        const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, nextRunId));
+        console.error("GOL74_STAGED_FAILURE", run && { status: run.status, error: run.error, errorCode: run.errorCode, runtimeMode: run.runtimeMode, driverKind: run.driverKind, start: run.startedAt });
+      }
+      throw error;
+    } finally {
+      if (nextRunId) await hb.cancelRun(nextRunId, "Reactivate test cleanup");
+      await hb.drainActiveRunExecutions();
+      await f.events.unsubscribe(f.principal, f.subscription);
+      await f.events.stop();
+      await new Promise<void>(resolve => listener.close(() => resolve()));
+    }
+  }, 60000);
 
   it("allows paused Dot fence delivery and acknowledgements without task authority", async () => {
     const f = await fixture();

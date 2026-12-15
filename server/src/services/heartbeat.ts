@@ -1345,7 +1345,18 @@ export function heartbeatService(
 
   const heartbeatQueue = createHeartbeatQueue(db, {
     canStartNewExternalBotWork: async agent => {
-      if (agent.adapterType !== "paperclip_runner" || agent.adapterConfig.provider !== "grok_bot") return true;
+      if (agent.adapterType !== "paperclip_runner") return true;
+      if (agent.adapterConfig.provider === "openai_dot") {
+        const bindingId = readNonEmptyString(agent.adapterConfig.dotBindingId);
+        if (bindingId) {
+          // A terminal Runner can leave an outstanding offer. Retire that offer
+          // before the queue reaches the overlap guard; live work is still fenced
+          // by the ordinary admission checks and keeps its authority.
+          await dotRunnerBroker(db).reconcileTerminalAssignments(agent.companyId, agent.id, bindingId);
+        }
+        return true;
+      }
+      if (agent.adapterConfig.provider !== "grok_bot") return true;
       const aiConnection = aiRuntimeConnectionBindingSchema.safeParse(agent.runtimeConfig?.aiConnection);
       if (aiConnection.success && aiConnection.data.mode === "router") return true;
       return dotRunnerBroker(db).canStartNewWork(agent.companyId, agent.id,
