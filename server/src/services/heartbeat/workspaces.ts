@@ -467,6 +467,10 @@ export async function ensureManagedProjectWorkspace(input: {
       cwd = `${cwd}-${createHash("sha256").update(input.repoUrl).digest("hex").slice(0, 12)}`;
     }
   }
+  // Acquire the source lock before publishing or joining a checkout in flight.
+  // Otherwise its owner can wait for the caller's project lock while the
+  // caller waits for the checkout promise.
+  await retainCurrentWorkspaceSource(cwd);
   const inFlight = managedCheckoutMaterializations.get(cwd);
   if (inFlight) {
     await inFlight;
