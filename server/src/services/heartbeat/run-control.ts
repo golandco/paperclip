@@ -1001,7 +1001,22 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       const sourceId = blocker?.runId;
       if (!sourceId || !isUuidLike(sourceId)) continue;
       const run = await getRunExecutionWait(wake.companyId, sourceId);
-      if (!run || run.companyId !== wake.companyId || run.agentId !== wake.agentId) continue;
+      if (!run || run.companyId !== wake.companyId) continue;
+      if (run.agentId !== wake.agentId) {
+        // Re-evaluate only the current assignee's saved human input behind a
+        // failed Dot hold. Normal queue admission must independently prove the
+        // unaccepted offer and local shutdown; never retry the former owner's run.
+        if (blocker?.cause === "provider_effect_inventory_unavailable" &&
+            parseObject(wake.payload?.executionWait).reason === "source_unavailable" && run.runtimeMode === "native" &&
+            run.status === "failed" && run.errorCode === "native_provider_terminal_failed" &&
+            (run.nativeIssueId ?? run.issueId ?? run.contextSnapshot?.issueId) === issueId) {
+          await resumeSavedComments(wake.companyId, wake.id).catch(err => {
+            scope.onError?.(err);
+            logger.warn({ err, runId: run.id }, "failed to resume saved input after Dot handoff");
+          });
+        }
+        continue;
+      }
       if (canContinueCancelledRun(run)) {
         await resumeSavedComments(wake.companyId, wake.id).catch(err => {
           scope.onError?.(err);

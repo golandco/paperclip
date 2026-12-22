@@ -144,6 +144,33 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
         expect(result).toBeNull();
         expect(rejected).toEqual([mode === "live_successor" ? "execution_active" : "source_unavailable"]);
       }
+      await db.update(agents).set({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } })
+        .where(eq(agents.id, nextAgentId));
+      // Keep real process dispatch unavailable. Exercise the persisted queue with an unrelated occupied slot.
+      await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: nextAgentId, status: "running" });
+      await db.update(agentWakeupRequests).set({ updatedAt: new Date(0),
+        payload: { issueId: f.issueId, commentId: f.commentId,
+          executionWait: { reason: "source_unavailable" },
+          _paperclipWakeContext: { issueId: f.issueId, wakeReason: "issue_commented",
+            wakeCommentId: f.commentId, wakeCommentIds: [f.commentId] } },
+      }).where(eq(agentWakeupRequests.id, wakeId));
+      const heartbeat = heartbeatService(db);
+      const scope = { companyId: f.companyId, requestId: wakeId };
+      await Promise.all([heartbeat.resumeExecutionWaitComments(scope), heartbeat.resumeExecutionWaitComments(scope)]);
+      const candidate = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId),
+        eq(heartbeatRuns.agentId, nextAgentId), eq(heartbeatRuns.status, "queued")));
+      const [receipt] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakeId));
+      const [hold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.issueId));
+      if (mode === "control_ack") {
+        expect({ wake: receipt.status, successorCount: candidate.length, hold: hold.outcome })
+          .toEqual({ wake: "coalesced", successorCount: 1, hold: "cancelled" });
+        expect(receipt.runId).toBe(candidate[0]!.id);
+        expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toBeNull();
+      } else {
+        expect({ wake: receipt.status, successorCount: candidate.length, hold: hold.outcome })
+          .toEqual({ wake: "deferred_issue_execution", successorCount: 0, hold: "blocked" });
+        expect(receipt.runId).toBeNull();
+      }
       const [old] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.sourceRunId));
       expect(old).toMatchObject({ status: "failed", agentId: f.agentId });
     });
