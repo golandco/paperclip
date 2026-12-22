@@ -21,7 +21,7 @@ import { beforeAll, afterAll, describe, it, expect, vi } from "vitest";
 import {
   applyPendingMigrations, approvals, issueApprovals, issueThreadInteractions, chatConversations, chatEndpoints, toolApplications, toolConnections,
   agentWakeupRequests, agents, companies, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions,
-  issues, nativeRunFinalizations, nativeRunResults, completionContracts, environmentLeases, environments, issueRelations, issueTreeHolds, issueTreeHoldMembers, workspaceOperations, type Db,
+  issues, nativeRunFinalizations, nativeRunResults, dotAgentBindings, dotRunnerAssignments, dotRunnerOperations, completionContracts, environmentLeases, environments, issueRelations, issueTreeHolds, issueTreeHoldMembers, workspaceOperations, type Db,
 } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase, getEmbeddedPostgresTestSupport } from "../__tests__/helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "../__tests__/helpers/external-test-database.js";
@@ -95,6 +95,58 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
       onBlocked: reason => blocked.push(reason) });
     return { result, blocked, reads };
   }
+  it.each(["control_ack", "provider_work", "accepted", "live_successor"])(
+    "admits only a proven unaccepted Dot handoff for a new assignee (%s)", async mode => {
+      const f = await seed();
+      const nextAgentId = randomUUID(), bindingId = randomUUID(), offerId = randomUUID(), wakeId = randomUUID();
+      const finishedAt = new Date("2026-09-11T10:00:00Z");
+      const acceptBy = new Date("2026-09-11T09:59:58Z");
+      await db.insert(agents).values({ id: nextAgentId, companyId: f.companyId, name: "Current owner",
+        role: "engineer", adapterType: "opencode_local", status: "idle" });
+      await db.update(issues).set({ assigneeAgentId: nextAgentId, status: "in_progress" }).where(eq(issues.id, f.issueId));
+      const [source] = await db.update(heartbeatRuns).set({ driverKind: "openai_dot_mcp",
+        errorCode: "native_provider_terminal_failed", finishedAt }).where(eq(heartbeatRuns.id, f.sourceRunId)).returning();
+      await db.transaction(async tx => {
+        expect(await recordNativeLocalProcessStop(tx as unknown as typeof db, source!)).toBe(true);
+        await tx.update(heartbeatRuns).set({ processPid: null }).where(eq(heartbeatRuns.id, f.sourceRunId));
+      });
+      await db.update(nativeRunFinalizations).set({ failureDetail: { originalFailureCode: "dot_assignment_expired" } })
+        .where(eq(nativeRunFinalizations.runId, f.sourceRunId));
+      await db.update(issueRecoveryActions).set({ cause: "provider_effect_inventory_unavailable" })
+        .where(eq(issueRecoveryActions.sourceIssueId, f.issueId));
+      await db.insert(dotAgentBindings).values({ id: bindingId, companyId: f.companyId, agentId: f.agentId,
+        operatorId: "test-board", generation: 1, status: "ready" });
+      await db.insert(dotRunnerAssignments).values({ id: offerId, companyId: f.companyId,
+        bindingId, bindingGeneration: 1, agentId: f.agentId, runId: f.sourceRunId,
+        normalizedSessionId: randomUUID(), turnId: randomUUID(), controllerGeneration: 1,
+        catalogDigest: "test", status: "fenced", projection: {}, acceptBy, expiresAt: finishedAt,
+        acceptedAt: mode === "accepted" ? acceptBy : null });
+      await db.insert(dotRunnerOperations).values({ companyId: f.companyId, assignmentId: offerId,
+        requestId: randomUUID(), digest: "test-control", status: "completed",
+        command: { action: mode === "provider_work" ? "tool" : "control_ack", assignmentId: offerId },
+        outcome: { status: "acknowledged", message: "recorded", externalStopConfirmed: false } });
+      await db.insert(agentWakeupRequests).values({ id: wakeId, companyId: f.companyId, agentId: nextAgentId,
+        source: "automation", reason: "issue_commented", status: "deferred_issue_execution",
+        requestedByActorType: "user", requestedByActorId: "board",
+        payload: { issueId: f.issueId, commentId: f.commentId,
+          _paperclipWakeContext: { issueId: f.issueId, wakeReason: "issue_commented", wakeCommentIds: [f.commentId] } } });
+      if (mode === "live_successor") await db.insert(heartbeatRuns).values({
+        companyId: f.companyId, agentId: nextAgentId, issueId: f.issueId, status: "running" });
+      const rejected: string[] = [];
+      const result = await db.transaction(tx => admitExplicitNativeContinuation({
+        ...f, agentId: nextAgentId, db: tx as unknown as typeof db, queuedCommentRequestId: wakeId, dryRun: true,
+        onBlocked: reason => rejected.push(reason),
+      }));
+      if (mode === "control_ack") {
+        expect(rejected).toEqual([]);
+        expect(result).toMatchObject({ previousRunId: f.sourceRunId, commentId: f.commentId });
+      } else {
+        expect(result).toBeNull();
+        expect(rejected).toEqual([mode === "live_successor" ? "execution_active" : "source_unavailable"]);
+      }
+      const [old] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.sourceRunId));
+      expect(old).toMatchObject({ status: "failed", agentId: f.agentId });
+    });
   const PRIOR_OWNER_REFUSAL = "runner_state_identity_mismatch: prior_owner_terminal_state_indeterminate; "
     + "retirement_refused=journal_commands_unsettled(turn.start.failed)";
   it.each([

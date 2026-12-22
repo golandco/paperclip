@@ -1,3 +1,4 @@
+import { hasWorkspaceRestoreFailure } from "@paperclipai/shared";
 import { notifyUnsafeWorkspaceExportRecovery } from "./unsafe-workspace-export-notifications.js";
 import { nativeEffectiveRunTerminalStateSql, nativeEffectiveRunTerminalStateSqlText } from "./native-runtime/native-accepted-outcome.js";
 import { agentDirectoryPreparationWaitPredicate, isAgentDirectoryPreparationWait } from "./pre-dispatch-execution-evidence.js";
@@ -43,7 +44,7 @@ import { canResumePreservedResultFinalization } from "./preserved-result-finaliz
 import { isServerReplacementInterruption } from "./server-replacement-interruption.js";
 import { normalizeAgentNameKey } from "./agent-name-key.js";
 import { liftInterruptionBlock } from "./interruption-block-release.js";
-import { mayUseExpiredOfferAsStoppedHandoff } from "./expired-dot-handoff.js";
+import { mayUseExpiredOfferAsStoppedHandoff, onlyUnacceptedOfferControlAcknowledgement } from "./expired-dot-handoff.js";
 
 type Run = Pick<typeof heartbeatRuns.$inferSelect,
   "id" | "companyId" | "agentId" | "status" | "startedAt" | "finishedAt" | "createdAt" |
@@ -423,8 +424,13 @@ export async function admitExplicitNativeContinuation(input: {
       const offers = await db.select().from(dotRunnerAssignments).where(and(
         eq(dotRunnerAssignments.companyId, companyId), eq(dotRunnerAssignments.runId, run.id),
       )).limit(2).for("update");
-      const [operation] = offers.length === 1 ? await db.select({ id: dotRunnerOperations.id }).from(dotRunnerOperations)
-        .where(and(eq(dotRunnerOperations.companyId, companyId), eq(dotRunnerOperations.assignmentId, offers[0]!.id))).limit(1) : [];
+      const operations = offers.length === 1 ? await db.select({
+        status: dotRunnerOperations.status, command: dotRunnerOperations.command, outcome: dotRunnerOperations.outcome,
+      }).from(dotRunnerOperations).where(and(
+        eq(dotRunnerOperations.companyId, companyId), eq(dotRunnerOperations.assignmentId, offers[0]!.id),
+      )).limit(2) : [];
+      const onlyControlAck = offers.length === 1 &&
+        onlyUnacceptedOfferControlAcknowledgement(offers[0]!.id, operations);
       const [toolCall] = await db.select({ id: toolInvocations.id }).from(toolInvocations)
         .where(and(eq(toolInvocations.companyId, companyId), eq(toolInvocations.runId, run.id))).limit(1);
       const [checkpoint] = await db.select({ part: nativeRunnerCheckpoints.part }).from(nativeRunnerCheckpoints)
@@ -443,7 +449,7 @@ export async function admitExplicitNativeContinuation(input: {
         offers: offers.map(offer => ({ status: offer.status, acceptedAt: offer.acceptedAt,
           belongsToSource: offer.agentId === run.agentId,
           expiredBeforeFinish: !!run.finishedAt && offer.acceptBy <= run.finishedAt })),
-        hasRecordedWork: Boolean(operation || toolCall || checkpoint),
+        hasRecordedWork: !onlyControlAck || Boolean(toolCall || checkpoint),
       })) return blocked("source_unavailable", "The previous execution has not finished or its owner changed. Your message is saved.");
       if (await hasPendingRunCleanup(db, companyId, run.id))
         return blocked("cleanup_pending", "Waiting for the previous run to finish cleanup. Your message is saved.");
