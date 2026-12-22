@@ -1,3 +1,4 @@
+import { hasWorkspaceRestoreFailure } from "@paperclipai/shared";
 import { notifyUnsafeWorkspaceExportRecovery } from "./unsafe-workspace-export-notifications.js";
 import { nativeEffectiveRunTerminalStateSql, nativeEffectiveRunTerminalStateSqlText } from "./native-runtime/native-accepted-outcome.js";
 import { agentDirectoryPreparationWaitPredicate, isAgentDirectoryPreparationWait } from "./pre-dispatch-execution-evidence.js";
@@ -26,7 +27,8 @@ import { and, desc, eq, gt, inArray, isNull, ne, not, or, sql, type SQL } from "
 import {
   agents, agentWakeupRequests, approvals, issueApprovals, issueThreadInteractions,
   environmentLeases, heartbeatRuns, issueComments, issueRecoveryActions,
-  issues, nativeRunFinalizations, nativeRunResults, type Db,
+  issues, nativeRunFinalizations, nativeRunResults, dotRunnerAssignments, dotRunnerOperations,
+  nativeRunnerCheckpoints, toolInvocations, type Db,
 } from "@paperclipai/db";
 import { executionBlockerPredicate, getExecutionBlocker, hasPendingRunCleanup, nativeExecutionRecoveryActionPredicate, restoreHoldPredicate, restoreHoldReleasedForCurrentOwnerPredicate } from "./execution-blocker.js";
 import { buildExecutionContinuation } from "./execution-continuation.js";
@@ -42,6 +44,7 @@ import { canResumePreservedResultFinalization } from "./preserved-result-finaliz
 import { isServerReplacementInterruption } from "./server-replacement-interruption.js";
 import { normalizeAgentNameKey } from "./agent-name-key.js";
 import { liftInterruptionBlock } from "./interruption-block-release.js";
+import { mayUseExpiredOfferAsStoppedHandoff, onlyUnacceptedOfferControlAcknowledgement } from "./expired-dot-handoff.js";
 
 type Run = Pick<typeof heartbeatRuns.$inferSelect,
   "id" | "companyId" | "agentId" | "status" | "startedAt" | "finishedAt" | "createdAt" |
@@ -375,6 +378,7 @@ export async function admitExplicitNativeContinuation(input: {
     remote: boolean; leaseIds: string[] }> = [];
   const stoppedSessions: Array<{ evidence: Record<string, unknown>; retire: () => boolean }> = [];
   const cancelledStartupIds = new Set<string>();
+  const expiredHandoffSourceIds = new Set<string>();
   for (const action of sourceChecks) {
     const runId = action.evidence.runId ?? action.evidence.sourceRunId;
     if (typeof runId !== "string") return blocked("source_missing", "The stopped run could not be identified. Your message is saved.");
@@ -382,7 +386,7 @@ export async function admitExplicitNativeContinuation(input: {
     let [run] = await db.select({ ...continuationRunFields, runnerProfileJson: preflightProfile }).from(heartbeatRuns).where(and(
       eq(heartbeatRuns.companyId, companyId), sql`${heartbeatRuns.id}::text = ${runId}`,
     ));
-    if (!run || run.agentId !== agentId || !terminal.includes(run.status) ||
+    if (!run || !terminal.includes(run.status) ||
         (run.nativeIssueId ?? run.issueId ?? run.contextSnapshot?.issueId) !== issueId ||
         !run.finishedAt) return blocked("source_unavailable", "The previous execution has not finished or its owner changed. Your message is saved.");
     if (!queuedInterrupt && !queuedRequest && authorizedAt <= userStopBoundaryAt(run)!) return blocked("message_predates_stop", "This message arrived before the previous run stopped. Send a new message to continue.");
@@ -396,6 +400,61 @@ export async function admitExplicitNativeContinuation(input: {
     if (!lockedRun || lockedRun.status !== run.status || lockedRun.agentId !== run.agentId ||
         lockedRun.finishedAt?.getTime() !== run.finishedAt.getTime()) return refused("execution_settling", "Waiting for the previous run to stop. Your message will start automatically.");
     run = lockedRun;
+    const formerAssignee = run.agentId !== agentId;
+    if (formerAssignee) {
+      // Only a new, undelivered human message on this shared task can start
+      // work for its already-authorized current assignee. Retry cannot adopt
+      // the old agent's input, provider session, or workspace.
+      const freshUserMessage = Boolean(comment && (queuedRequest || nativeQueuedSend)
+        && !retry && !taskRetry && !response && !partiallyDeliveredQueue
+        && !task.conversationAgentId && task.status === "in_progress" && run.finishedAt
+        && comment.createdAt > run.finishedAt);
+      if (!freshUserMessage || action.cause !== "provider_effect_inventory_unavailable"
+          || coordinator?.failureDetail?.originalFailureCode !== "dot_assignment_expired"
+          || run.runtimeMode !== "native" || run.status !== "failed"
+          || run.errorCode !== "native_provider_terminal_failed"
+          || hasRequiredWorkspaceRecovery(run.resultJson) || hasWorkspaceRestoreFailure(run.resultJson))
+        return blocked("source_unavailable", "The previous execution has not finished or its owner changed. Your message is saved.");
+      const [currentTask] = await db.select({ assigneeAgentId: issues.assigneeAgentId, status: issues.status,
+        conversationAgentId: issues.conversationAgentId }).from(issues).where(and(
+        eq(issues.companyId, companyId), eq(issues.id, issueId),
+      )).for("update");
+      if (currentTask?.assigneeAgentId !== agentId || currentTask.status !== "in_progress" || currentTask.conversationAgentId)
+        return blocked("source_unavailable", "The current task assignment changed. Your message is saved.");
+      const offers = await db.select().from(dotRunnerAssignments).where(and(
+        eq(dotRunnerAssignments.companyId, companyId), eq(dotRunnerAssignments.runId, run.id),
+      )).limit(2).for("update");
+      const operations = offers.length === 1 ? await db.select({
+        status: dotRunnerOperations.status, command: dotRunnerOperations.command, outcome: dotRunnerOperations.outcome,
+      }).from(dotRunnerOperations).where(and(
+        eq(dotRunnerOperations.companyId, companyId), eq(dotRunnerOperations.assignmentId, offers[0]!.id),
+      )).limit(2) : [];
+      const onlyControlAck = offers.length === 1 &&
+        onlyUnacceptedOfferControlAcknowledgement(offers[0]!.id, operations);
+      const [toolCall] = await db.select({ id: toolInvocations.id }).from(toolInvocations)
+        .where(and(eq(toolInvocations.companyId, companyId), eq(toolInvocations.runId, run.id))).limit(1);
+      const [checkpoint] = await db.select({ part: nativeRunnerCheckpoints.part }).from(nativeRunnerCheckpoints)
+        .where(and(eq(nativeRunnerCheckpoints.companyId, companyId), eq(nativeRunnerCheckpoints.runId, run.id))).limit(1);
+      if (!mayUseExpiredOfferAsStoppedHandoff({
+        freshUserMessage,
+        exactTask: (run.nativeIssueId ?? run.issueId ?? run.contextSnapshot?.issueId) === issueId,
+        assignmentChanged: formerAssignee && task.assigneeAgentId === agentId,
+        recoveryCause: action.cause,
+        failure: coordinator?.failureDetail?.originalFailureCode,
+        controllerTerminal: coordinator?.phase === "terminal_failure" && coordinator.leaseOwner === null
+          && !coordinator.failureDetail?.successorRunId
+          && (!run.controllerLeaseExpiresAt || run.controllerLeaseExpiresAt <= new Date()),
+        hasResult: Boolean(coordinator?.resultId || run.resultJson?.apiToolReceipts),
+        stopVerified: !run.processPid && !run.processGroupId && await hasNativeLocalProcessStop(db, companyId, run.id),
+        offers: offers.map(offer => ({ status: offer.status, acceptedAt: offer.acceptedAt,
+          belongsToSource: offer.agentId === run.agentId,
+          expiredBeforeFinish: !!run.finishedAt && offer.acceptBy <= run.finishedAt })),
+        hasRecordedWork: !onlyControlAck || Boolean(toolCall || checkpoint),
+      })) return blocked("source_unavailable", "The previous execution has not finished or its owner changed. Your message is saved.");
+      if (await hasPendingRunCleanup(db, companyId, run.id))
+        return blocked("cleanup_pending", "Waiting for the previous run to finish cleanup. Your message is saved.");
+      expiredHandoffSourceIds.add(run.id);
+    }
     // A user's message written after their Stop request is new direction even
     // when the stopped native run settled later.
     const stoppedAt = userStopBoundaryAt(run)!;
@@ -415,7 +474,7 @@ export async function admitExplicitNativeContinuation(input: {
             (input.taskRetryRequestId ? recovery.intentId === input.taskRetryRequestId : true);
         })?.evidence ?? action.evidence
       : action.evidence;
-    const freshIntent = await canSelectFreshWorkspace({ db, companyId, issueId, agentId, actorId,
+    const freshIntent = formerAssignee ? null : await canSelectFreshWorkspace({ db, companyId, issueId, agentId, actorId,
       sourceRunId: run.id, evidence: strategyEvidence, taskRetryRequestId: input.taskRetryRequestId,
       queuedRequestId: input.queuedCommentRequestId ?? savedChatRequestId });
     const legacyUserTurn = failedPreparation || run.runtimeMode === "legacy" &&
@@ -680,7 +739,8 @@ export async function admitExplicitNativeContinuation(input: {
       (taskRetry && !sources.some(run => run.id === taskRetry.sourceRunId))) return refused("previous_execution_unverified", PREVIOUS_EXECUTION_UNVERIFIED);
   const [active] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, companyId),
-    or(eq(heartbeatRuns.nativeIssueId, issueId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`),
+    or(eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.issueId, issueId),
+      sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`),
     inArray(heartbeatRuns.status, ["running", "queued", "scheduled_retry"]),
     ne(heartbeatRuns.id, input.successorRunId),
   )).limit(1);
@@ -711,7 +771,8 @@ export async function admitExplicitNativeContinuation(input: {
       commentBodyHash: createHash("sha256").update(comment.body).digest("hex") } : {}),
     ...(queuedInterrupt ? { queuedCommentInterruptId: input.queuedCommentInterruptId } : {}),
     ...(queuedRequest ? { queuedCommentRequestId: input.queuedCommentRequestId } : {}), runId: input.successorRunId,
-    previousRunId: previous.id, recordedAt: new Date().toISOString() };
+    previousRunId: previous.id, recordedAt: new Date().toISOString(),
+    ...(expiredHandoffSourceIds.size ? { stoppedUnacceptedHandoffRunIds: [...expiredHandoffSourceIds] } : {}) };
   if (input.queuedCommentInterruptId) await db.update(agentWakeupRequests).set({
     payload: sql`jsonb_set(${agentWakeupRequests.payload}, '{queuedCommentInterrupt,continuation}', ${JSON.stringify(authorization)}::jsonb)`,
   }).where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.id, input.queuedCommentInterruptId),
