@@ -376,6 +376,22 @@ impl State {
             "assignmentRevision":self.assignment_revision})
     }
 
+    fn complete_turn(&mut self, item_id: &str) -> Result<(), DurableRunnerError> {
+        let result = self
+            .completion
+            .clone()
+            .ok_or_else(|| invalid("Dot completion is missing"))?;
+        self.lifecycle = "completed".to_owned();
+        self.tools
+            .settle_turn("completed")
+            .map_err(|e| invalid(e.to_string()))?;
+        self.push("run.result.proposed", result.clone())?;
+        self.push("item.completed", json!({"provider":self.descriptor.kind,"item":{"id":item_id,"type":"agentMessage","text":result["summary"],"phase":"final_answer"}}))?;
+        self.push("turn.completed", json!({"provider":self.descriptor.kind,"providerTurnId":self.turn_id,"status":"completed"}))?;
+        self.push("run.terminal", json!({"schema":"paperclip.prp.terminal.v1","turnTerminalState":"completed","runTerminalState":"succeeded","reportedWorkDisposition":result["reportedWorkDisposition"]}))?;
+        Ok(())
+    }
+
     fn settle(&mut self, id: &str, outcome: Value) -> Result<(), DurableRunnerError> {
         self.operations
             .get_mut(id)
@@ -691,32 +707,27 @@ impl ExternalCommandExecutor {
                 json!({"status":"completed"})
             }
             "finish" => {
-                if state.lifecycle != "running"
-                    || state.tools.pending_calls().next().is_some()
-                    || state.runtime_inputs.values().any(|input| !input.consumed)
-                {
-                    return Err(invalid("Dot cannot finish with unsettled tool calls"));
-                }
                 let submitted = &op.input["result"];
-                if state.completion.as_ref() != Some(submitted)
-                    && state.completion_input.as_ref() != Some(submitted)
+                if state.lifecycle == "completed"
+                    && (state.completion.as_ref() == Some(submitted)
+                        || state.completion_input.as_ref() == Some(submitted))
                 {
-                    return Err(invalid("Dot must successfully invoke paperclip_finish or paperclip_block with this result first"));
+                    json!({"status":"completed"})
+                } else {
+                    if state.lifecycle != "running"
+                        || state.tools.pending_calls().next().is_some()
+                        || state.runtime_inputs.values().any(|input| !input.consumed)
+                    {
+                        return Err(invalid("Dot cannot finish with unsettled tool calls"));
+                    }
+                    if state.completion.as_ref() != Some(submitted)
+                        && state.completion_input.as_ref() != Some(submitted)
+                    {
+                        return Err(invalid("Dot must successfully invoke paperclip_finish or paperclip_block with this result first"));
+                    }
+                    state.complete_turn(&id)?;
+                    json!({"status":"completed"})
                 }
-                let result = state
-                    .completion
-                    .clone()
-                    .ok_or_else(|| invalid("Dot completion is missing"))?;
-                state.lifecycle = "completed".to_owned();
-                state
-                    .tools
-                    .settle_turn("completed")
-                    .map_err(|e| invalid(e.to_string()))?;
-                state.push("run.result.proposed", result.clone())?;
-                state.push("item.completed", json!({"provider":state.descriptor.kind,"item":{"id":id,"type":"agentMessage","text":result["summary"],"phase":"final_answer"}}))?;
-                state.push("turn.completed", json!({"provider":state.descriptor.kind,"providerTurnId":state.turn_id,"status":"completed"}))?;
-                state.push("run.terminal", json!({"schema":"paperclip.prp.terminal.v1","turnTerminalState":"completed","runTerminalState":"succeeded","reportedWorkDisposition":result["reportedWorkDisposition"]}))?;
-                json!({"status":"completed"})
             }
             _ => return Err(invalid("Dot action is unsupported")),
         };
@@ -744,6 +755,7 @@ impl ExternalCommandExecutor {
         {
             return Err(invalid("Dot semantic receipt does not match the tool call"));
         }
+        let mut accepted_completion = false;
         if matches!(
             result.operation_id.as_str(),
             "paperclip_finish" | "paperclip_block"
@@ -795,12 +807,20 @@ impl ExternalCommandExecutor {
             }
             state.completion = Some(completion);
             state.completion_input = Some(accepted_input);
+            accepted_completion = true;
         }
         let outcome =
             json!({"status":"completed","isError":result.is_error,"result":result.result});
         // Identical semantic result retries do not produce another mailbox wakeup.
         if state.operations[&result.call_id].outcome != outcome {
             state.settle(&result.call_id, outcome)?;
+        }
+        // An accepted completion report is the authoritative result. Dot's
+        // follow-up finish command is optional bookkeeping: close the turn here
+        // so a provider that stops after paperclip_finish cannot hang until the
+        // execution authority expires hours later.
+        if accepted_completion && state.lifecycle == "running" {
+            state.complete_turn(&result.call_id)?;
         }
         Ok(json!({"status":"delivered","callId":result.call_id}))
     }
@@ -1121,7 +1141,7 @@ mod tests {
             fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
         }
         let now = crate::durable::current_unix_ms().unwrap();
-        let tools = ["save_report", "paperclip_finish"]
+        let tools = ["save_report", "paperclip_finish", "paperclip_block"]
             .into_iter()
             .map(|name| AuthorizedTool {
                 operation_id: name.into(),
@@ -1391,6 +1411,163 @@ mod tests {
                 .filter(|event| event.event_type == "run.result.proposed")
                 .count(),
             1
+        );
+    }
+    #[test]
+    fn accepted_completion_closes_turn_without_dot_finish_command() {
+        let dir = TestDirectory::new();
+        let mut e = prepared(dir.path());
+        accept(&mut e);
+        let result = json!({"schema":"paperclip.run_result.v1","reportedWorkDisposition":"done","summary":"Saved report",
+            "completionClaim":{"contractRevision":"contract-1","objectiveSatisfied":true,"criteria":[{"criterionId":"criterion-1","status":"satisfied","evidenceRefs":[]}],"remainingWork":[]},
+            "evidence":[],"verification":[],"attentionRequests":[],"artifacts":[]});
+        call(
+            &mut e,
+            "external_provider.operation",
+            operation(
+                "completion-1",
+                "tool",
+                json!({"name":"paperclip_finish","arguments":result}),
+            ),
+        );
+        call(
+            &mut e,
+            "semantic_tool.result",
+            json!({"callId":"completion-1","operationId":"paperclip_finish","result":{"accepted":true},"isError":false}),
+        );
+        assert_eq!(e.state.as_ref().unwrap().lifecycle, "completed");
+        let events = e.poll_events().unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.event_type == "run.result.proposed")
+                .count(),
+            1
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.event_type == "turn.completed")
+                .count(),
+            1
+        );
+        assert_completed_terminal(&events, "done");
+        e.acknowledge_events(events.len()).unwrap();
+        // A late Dot finish command is an idempotent acknowledgement and cannot duplicate terminal events.
+        let late = call(
+            &mut e,
+            "external_provider.operation",
+            operation("finish-late", "finish", json!({"result":result})),
+        );
+        assert_eq!(late["status"], "completed");
+        let late_events = e.poll_events().unwrap();
+        assert!(late_events.iter().all(|event| !matches!(
+            event.event_type.as_str(),
+            "run.result.proposed" | "turn.completed" | "run.terminal" | "turn.failed"
+        )));
+        e.acknowledge_events(late_events.len()).unwrap();
+        // The accepted result remains terminal even after the original authority deadline.
+        e.state.as_mut().unwrap().descriptor.expires_at_unix_ms =
+            crate::durable::current_unix_ms().unwrap() - 1;
+        assert!(e.poll_events().unwrap().is_empty());
+        assert_eq!(e.state.as_ref().unwrap().lifecycle, "completed");
+    }
+    #[test]
+    fn accepted_block_closes_turn_with_blocked_disposition() {
+        let dir = TestDirectory::new();
+        let mut e = prepared(dir.path());
+        accept(&mut e);
+        let result = json!({"schema":"paperclip.run_result.v1","reportedWorkDisposition":"blocked","summary":"Blocked on external access",
+            "completionClaim":{"contractRevision":"contract-1","objectiveSatisfied":false,"criteria":[{"criterionId":"criterion-1","status":"not_satisfied","evidenceRefs":[]}],"remainingWork":[]},
+            "evidence":[],"verification":[],"attentionRequests":[],"artifacts":[],"blocker":{"reasonCode":"external_access_missing","owner":{"kind":"user","name":"Owner"},"unblockAction":"Grant access","scope":"task_wide"}});
+        call(
+            &mut e,
+            "external_provider.operation",
+            operation(
+                "block-1",
+                "tool",
+                json!({"name":"paperclip_block","arguments":result}),
+            ),
+        );
+        call(
+            &mut e,
+            "semantic_tool.result",
+            json!({"callId":"block-1","operationId":"paperclip_block","result":{"accepted":true},"isError":false}),
+        );
+        assert_eq!(e.state.as_ref().unwrap().lifecycle, "completed");
+        let events = e.poll_events().unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.event_type == "run.result.proposed")
+                .count(),
+            1
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.event_type == "turn.completed")
+                .count(),
+            1
+        );
+        assert_completed_terminal(&events, "blocked");
+        e.acknowledge_events(events.len()).unwrap();
+        // The accepted block remains terminal even after the original authority deadline.
+        e.state.as_mut().unwrap().descriptor.expires_at_unix_ms =
+            crate::durable::current_unix_ms().unwrap() - 1;
+        assert!(e.poll_events().unwrap().is_empty());
+        assert_eq!(e.state.as_ref().unwrap().lifecycle, "completed");
+    }
+    #[test]
+    fn accepted_monitor_finish_closes_turn_with_yielded_disposition() {
+        let dir = TestDirectory::new();
+        let mut e = prepared(dir.path());
+        accept(&mut e);
+        let result = json!({"schema":"paperclip.run_result.v1","reportedWorkDisposition":"yielded","summary":"Waiting for scheduled check",
+            "completionClaim":{"contractRevision":"contract-1","objectiveSatisfied":false,"criteria":[{"criterionId":"criterion-1","status":"unknown","evidenceRefs":[]}],"remainingWork":[]},
+            "evidence":[],"verification":[],"attentionRequests":[],"artifacts":[],"continuation":{"kind":"monitor","summary":"Check again later","idempotencyKey":"monitor-1"}});
+        call(
+            &mut e,
+            "external_provider.operation",
+            operation(
+                "monitor-1",
+                "tool",
+                json!({"name":"paperclip_finish","arguments":result}),
+            ),
+        );
+        call(
+            &mut e,
+            "semantic_tool.result",
+            json!({"callId":"monitor-1","operationId":"paperclip_finish","result":{"accepted":true},"isError":false}),
+        );
+        assert_eq!(e.state.as_ref().unwrap().lifecycle, "completed");
+        let events = e.poll_events().unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.event_type == "turn.completed")
+                .count(),
+            1
+        );
+        assert_completed_terminal(&events, "yielded");
+        e.acknowledge_events(events.len()).unwrap();
+        // The accepted monitor finish remains terminal after the original authority deadline.
+        e.state.as_mut().unwrap().descriptor.expires_at_unix_ms =
+            crate::durable::current_unix_ms().unwrap() - 1;
+        assert!(e.poll_events().unwrap().is_empty());
+        assert_eq!(e.state.as_ref().unwrap().lifecycle, "completed");
+    }
+    fn assert_completed_terminal(events: &[PolledEvent], reported_disposition: &str) {
+        let terminal = events
+            .iter()
+            .filter(|event| event.event_type == "run.terminal")
+            .collect::<Vec<_>>();
+        assert_eq!(terminal.len(), 1);
+        assert_eq!(
+            terminal[0].payload,
+            json!({"schema":"paperclip.prp.terminal.v1",
+            "turnTerminalState":"completed","runTerminalState":"succeeded",
+            "reportedWorkDisposition":reported_disposition})
         );
     }
     #[test]
