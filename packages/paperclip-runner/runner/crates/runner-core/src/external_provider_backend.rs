@@ -385,6 +385,14 @@ impl State {
         self.tools
             .settle_turn("completed")
             .map_err(|e| invalid(e.to_string()))?;
+        // The accepted completion is authoritative even when an earlier tool
+        // call never received its result. Expire those pending calls now so
+        // `session.close` can clean up the closed turn instead of failing with
+        // unsettled work and turning an accepted result into a post-result
+        // failure.
+        self.tools
+            .expire_closed_turn_calls()
+            .map_err(|e| invalid(e.to_string()))?;
         self.push("run.result.proposed", result.clone())?;
         self.push("item.completed", json!({"provider":self.descriptor.kind,"item":{"id":item_id,"type":"agentMessage","text":result["summary"],"phase":"final_answer"}}))?;
         self.push("turn.completed", json!({"provider":self.descriptor.kind,"providerTurnId":self.turn_id,"status":"completed"}))?;
@@ -1471,6 +1479,56 @@ mod tests {
             crate::durable::current_unix_ms().unwrap() - 1;
         assert!(e.poll_events().unwrap().is_empty());
         assert_eq!(e.state.as_ref().unwrap().lifecycle, "completed");
+    }
+    #[test]
+    fn accepted_completion_expires_pending_tool_call_before_session_close() {
+        let dir = TestDirectory::new();
+        let mut e = prepared(dir.path());
+        accept(&mut e);
+        // A tool call whose result never reaches the runner stays pending in
+        // the bridge while Dot proceeds to finish.
+        assert_eq!(
+            call(
+                &mut e,
+                "external_provider.operation",
+                operation(
+                    "unanswered-1",
+                    "tool",
+                    json!({"name":"save_report","arguments":{}})
+                ),
+            )["status"],
+            "pending"
+        );
+        let result = json!({"schema":"paperclip.run_result.v1","reportedWorkDisposition":"done","summary":"Saved report",
+            "completionClaim":{"contractRevision":"contract-1","objectiveSatisfied":true,"criteria":[{"criterionId":"criterion-1","status":"satisfied","evidenceRefs":[]}],"remainingWork":[]},
+            "evidence":[],"verification":[],"attentionRequests":[],"artifacts":[]});
+        call(
+            &mut e,
+            "external_provider.operation",
+            operation(
+                "completion-1",
+                "tool",
+                json!({"name":"paperclip_finish","arguments":result}),
+            ),
+        );
+        call(
+            &mut e,
+            "semantic_tool.result",
+            json!({"callId":"completion-1","operationId":"paperclip_finish","result":{"accepted":true},"isError":false}),
+        );
+        assert_eq!(e.state.as_ref().unwrap().lifecycle, "completed");
+        let events = e.poll_events().unwrap();
+        assert_completed_terminal(&events, "done");
+        e.acknowledge_events(events.len()).unwrap();
+        assert!(e
+            .state
+            .as_ref()
+            .unwrap()
+            .tools
+            .pending_calls()
+            .next()
+            .is_none());
+        assert_eq!(call(&mut e, "session.close", json!({}))["status"], "closed");
     }
     #[test]
     fn accepted_block_closes_turn_with_blocked_disposition() {
