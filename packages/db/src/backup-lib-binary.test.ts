@@ -82,7 +82,10 @@ describe("JavaScript backup binary SQL", () => {
       expect((await readdir(directory)).sort()).toEqual(
         [".paperclip-backup.lock", path.basename(result.backupFile)].sort(),
       );
-      expect(await readFile(path.join(directory, ".paperclip-backup.lock"), "utf8")).toBe("");
+      const lockRecord = JSON.parse(
+        await readFile(path.join(directory, ".paperclip-backup.lock"), "utf8"),
+      ) as Record<string, unknown>;
+      expect(lockRecord).toMatchObject({ version: 2, state: "idle" });
       await expect(verifyDatabaseBackupArchive(result.backupFile)).resolves.toMatchObject({
         sizeBytes: result.sizeBytes,
       });
