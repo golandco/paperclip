@@ -8,8 +8,77 @@ schemas. Defaults:
 
 - enabled
 - every 60 minutes
-- retain 30 days
+- keep the last 24 hours hourly, then 7 daily points, 4 weekly points, and
+  1 monthly point (the board `Backup retention` setting stores
+  `dailyDays: 7`, `weeklyWeeks: 4`, `monthlyMonths: 1`)
 - backup dir: `~/.paperclip/instances/default/data/backups`
+
+### Retention tiers
+
+Backup retention is multi-tier and uses the archive file's mtime with an IANA
+time zone (UTC by default):
+
+- **Hourly:** every backup newer than the hourly window (default 24 hours) is
+  kept.
+- **Daily:** one backup per local calendar day older than the hourly window,
+  for `dailyDays` available days. Sparse days continue to the next available
+  day; they do not collapse the tier.
+- **Weekly:** one backup per ISO week older than the oldest daily point, for
+  `weeklyWeeks` available weeks.
+- **Monthly:** one backup per calendar month older than the oldest weekly
+  point, for `monthlyMonths` available months.
+
+Everything else is a deletion candidate. The newest archive that passes gzip
+and non-empty SQL verification is always pinned, even if it falls outside the
+window. If a newer archive fails verification, pruning is blocked and no older
+copy is deleted. The pinned rollback list is retained independently of the
+buckets; each existing pinned archive is also verified before deletion, and a
+failed pinned verification blocks pruning. A pinned name that is not present
+also blocks pruning (`pinned_backup_not_found`) rather than being silently
+ignored.
+
+Each backup is written to a hidden temporary file, fsynced, gzip-verified, and
+atomically renamed to its final `.sql.gz` name. A cross-process OS advisory
+lock on a stable `.paperclip-backup.lock` inode (Linux `flock` inherited by the
+lock handle) serializes backup and prune runs. The lock inode is never unlinked
+or renamed; the kernel releases the lock automatically if the owner exits or
+crashes, and the diagnostic version-2 held/idle record is written only while
+the exclusive lock is held. Platforms without the `flock` helper fail closed.
+During rollout from the previous unlink-on-release lock, all old backup/prune
+writers must be stopped before enabling this version; live legacy v1 owners,
+a just-created empty legacy lock file, an unparseable/partial record, or
+cross-host legacy records also fail closed instead of mixing lock modes.
+Orphaned hidden temp files are removed under the lock after 24 hours, and the
+health check ignores hidden files. Deletion candidates are recomputed and revalidated before any file is
+unlinked; the exact plan (names, bytes, and reasons) is logged before deletion.
+Gzip/trailer and non-empty SQL checks are integrity checks, not a substitute for
+a real isolated restore verification.
+
+Inspect the exact plan without changing files:
+
+```sh
+# Preview matching the default server policy (daily 7, hourly 24h, UTC):
+pnpm paperclipai db:backup --prune-preview --retention-days 7 \
+  --hourly-hours 24 --time-zone UTC --json
+pnpm paperclipai db:backup --prune-preview --retention-days 7 \
+  --hourly-hours 24 --time-zone UTC --pin paperclip-20261224-132623.sql.gz
+```
+
+`--prune-preview` defaults to the server's daily 7 / hourly 24h / UTC policy
+when flags are omitted, but it cannot read the board's customized
+`backupRetention` setting; pass the exact `--retention-days`, `--hourly-hours`,
+and `--time-zone` values to match a customized board policy. The preview exits
+non-zero when the plan is blocked (for example a missing required rollback pin
+or failed newest-archive verification) so a rollout preflight cannot pass.
+
+Create a backup while only reporting retention candidates:
+
+```sh
+pnpm paperclipai db:backup --prune-dry-run --json
+```
+
+The server instance-admin endpoint `POST /api/instance/database-backups` also
+returns the computed `prunePlan`; the UI has no backup-create or prune action.
 
 Automatic backups are disabled for isolated worktree instances created with
 `paperclipai worktree init` or `paperclipai worktree:make`. Existing worktree
@@ -37,7 +106,17 @@ Environment overrides:
 - `PAPERCLIP_DB_BACKUP_IDLE_CHECKPOINT_ENABLED=1` enables verified final backups
   for owned idle sleep, with restart catch-up. Off by default; see
   [idle sleep safety](idle-sleep-safety.md) for the hosting and storage contract.
-- `PAPERCLIP_DB_BACKUP_RETENTION_DAYS=<days>`
+- `PAPERCLIP_DB_BACKUP_RETENTION_DAYS=<days>` is the config/CLI fallback for
+  one-off backups; the running server uses the instance `backupRetention`
+  setting from the board UI instead
+- `PAPERCLIP_DB_BACKUP_HOURLY_RETENTION_HOURS=<hours>` keeps every backup newer
+  than this many hours (default `24`, minimum `1`)
+- `PAPERCLIP_DB_BACKUP_RETENTION_TIMEZONE=<iana-zone>` selects the time zone
+  for daily/weekly/monthly buckets (default `UTC`)
+- `PAPERCLIP_DB_BACKUP_PINNED_FILES=<name1,name2>` pins extra backup basenames
+  (for example a rollback copy) independently of retention tiers
+- `PAPERCLIP_DB_BACKUP_PRUNE_DRY_RUN=true` computes and logs the exact prune
+  plan and bytes but deletes nothing; false or unset applies after verification
 - `PAPERCLIP_DB_BACKUP_DIR=/absolute/or/~/path`
 - `PAPERCLIP_DB_BACKUP_MAX_AGE_HOURS=<hours>` controls the `/api/health`
   stale-backup warning threshold
