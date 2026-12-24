@@ -116,6 +116,28 @@ describe("provider-neutral completion result schema", () => {
     }
   });
 
+  it("accepts exactly one explicit awaited-question UUID on a blocker result", () => {
+    const interactionId = "2cac15d6-3c8e-4053-8f7d-56f1442d8636";
+    const report = {
+      ...baseResult,
+      reportedWorkDisposition: "blocked",
+      completionClaim: { ...baseResult.completionClaim, objectiveSatisfied: false,
+        remainingWork: [{ description: "Wait for the question answer", blocksCompletion: true }] },
+      blocker: {
+        reasonCode: "approval_required", owner: { kind: "user", name: "Owner" },
+        unblockAction: "Answer the pending question", scope: "current_track",
+        awaitingInteractionIds: [interactionId],
+      },
+    };
+    for (const schema of [PRP_BLOCK_RESULT_OUTPUT_SCHEMA, PRP_BLOCK_RESULT_PROVIDER_INPUT_SCHEMA]) {
+      const check = new Ajv2020({ allErrors: true, strict: false }).compile(schema);
+      expect(check(report)).toBe(true);
+      for (const awaitingInteractionIds of [[], [interactionId, interactionId], ["not-a-uuid"], "not-an-array"]) {
+        expect(check({ ...report, blocker: { ...report.blocker, awaitingInteractionIds } })).toBe(false);
+      }
+    }
+  });
+
   it("propagates answer and wait descriptions into the actual Codex semantic tool schemas", () => {
     const tools = JSON.parse(JSON.stringify(codexSemanticToolSpecs()));
     const finish = tools.find(

@@ -80,6 +80,8 @@ export interface NativeEvidenceAssessment {
     /** The agent the report named as unblock owner, when it resolved to one. */
     ownerAgentId?: string | null;
     scope: "current_track" | "task_wide";
+    /** Explicit question binding from the blocker result; never inferred from other pending questions. */
+    awaitingInteractionIds?: string[];
   } | null;
   continuation: {
     kind: "same_agent" | "retry" | "delegated_issue" | "response_wake" | "monitor" | "case_handoff";
@@ -100,6 +102,14 @@ function record(value: unknown): Record<string, unknown> {
 
 function text(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
+}
+
+function explicitAwaitingInteractionIds(value: unknown): string[] | null {
+  if (!Array.isArray(value) || value.length !== 1) return null;
+  const [id] = value;
+  return typeof id === "string"
+    && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)
+    ? [id.toLowerCase()] : null;
 }
 
 function uuidRef(ref: string, prefixes: string[]): string | null {
@@ -291,6 +301,7 @@ export async function classifyNativeEvidence(input: {
   const reported = input.result.reportedWorkDisposition;
   const blocker = record(input.result.blocker);
   const blockerOwner = record(blocker.owner);
+  const awaitingInteractionIds = explicitAwaitingInteractionIds(blocker.awaitingInteractionIds);
   const ownerUserId = reported === "blocked" && typeof blocker.unblockAction === "string"
     ? await nativeBlockerUserId({ ...input, owner: blockerOwner }) : null;
   const continuation = record(input.result.continuation);
@@ -449,6 +460,7 @@ export async function classifyNativeEvidence(input: {
           ownerKind: nativeBlockerOwnerKind(blockerOwner),
           ownerAgentId: resolvedOwner.kind === "agent" ? resolvedOwner.agentId : null,
           scope: blocker.scope === "task_wide" ? "task_wide" : "current_track",
+          ...(awaitingInteractionIds ? { awaitingInteractionIds } : {}),
         }
       : null,
     continuation: reported === "yielded"

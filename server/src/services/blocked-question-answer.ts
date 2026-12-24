@@ -11,21 +11,31 @@ import {
 
 const BOARD_BOUND_BLOCKER_REASON_CODES = [NATIVE_AGENT_BLOCKER_HANDOFF_CODE, NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_CODE];
 const PERSON_RESOLVED_BLOCKER_OWNER_KINDS = ["user", "board", "external", "unspecified"];
+const UUID_EXACT_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export type AgentBlockingQuestionState = { lastStatusDecisionId: string; statusVersion: number };
+
+function explicitAwaitingInteractionId(value: unknown): string | null {
+  if (!Array.isArray(value) || value.length !== 1) return null;
+  const [id] = value;
+  return typeof id === "string" && UUID_EXACT_PATTERN.test(id) ? id.toLowerCase() : null;
+}
 
 export async function questionsAwaitedByAgentBlock(db: Pick<Db, "select">, input: {
   companyId: string; issueId: string; agentId: string | null | undefined; runId: string | null | undefined;
   reasonCode: string | null; toStatus: string; unblockOwner: unknown; blockerOwnerKind?: string;
+  awaitingInteractionIds?: readonly string[] | null;
 }): Promise<string[]> {
+  const explicitInteractionId = explicitAwaitingInteractionId(input.awaitingInteractionIds);
+  if (!explicitInteractionId) return [];
   const personResolves = input.blockerOwnerKind === undefined || BOARD_BOUND_BLOCKER_REASON_CODES.includes(input.reasonCode ?? "")
     ? input.unblockOwner === "board"
     : PERSON_RESOLVED_BLOCKER_OWNER_KINDS.includes(input.blockerOwnerKind);
   if (!input.agentId || !input.runId || input.toStatus !== "blocked" || !personResolves
     || !(AGENT_REPORTED_BLOCKER_REASON_CODES as readonly string[]).includes(input.reasonCode ?? "")) return [];
-  // Only a question created by this same run can be the blocker this decision
-  // records. A pending question from another run, or more than one pending
-  // question from this run, is ambiguous and must not be auto-bound.
+  // The blocker result must explicitly name the sole pending ordinary question
+  // created by this same run. Never infer a binding from another pending
+  // question when the blocker is actually waiting on an unrelated dependency.
   const rows = await db.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).where(and(
     eq(issueThreadInteractions.companyId, input.companyId),
     eq(issueThreadInteractions.issueId, input.issueId),
@@ -35,7 +45,7 @@ export async function questionsAwaitedByAgentBlock(db: Pick<Db, "select">, input
     isNull(issueThreadInteractions.dismissedAt),
     ordinaryQuestionCondition(),
   )).limit(2);
-  return rows.length === 1 ? [rows[0]!.id] : [];
+  return rows.length === 1 && rows[0]!.id.toLowerCase() === explicitInteractionId ? [rows[0]!.id] : [];
 }
 
 export async function agentBlockingQuestionState(db: Pick<Db, "select">, input: {
