@@ -2,14 +2,19 @@
  * Pure proof for "this blocked task is waiting on the agent's own question,
  * and the current applied blocked status decision still owns that wait".
  *
- * Native decisions record the exact pending interaction ids in
- * `awaitingInteractionIds`. Comment-driven legacy blocks can instead carry an
- * agent-owned `unblockDescriptor` when the latest applied decision preserved
- * the prior blocked status (`prior_status_terminal_preserved`); that legacy
- * proof is accepted only when the descriptor unambiguously names this exact
- * interaction and the interaction was resolved for this block. In both cases
- * the decision's `projectedStatusVersion` must still equal the issue's
- * authoritative `statusVersion`. Other manual or unrelated blocks stay parked.
+ * Native decisions persist the exact pending interaction ids in
+ * `awaitingInteractionIds` with the `agent_pending_question` provenance and a
+ * snapshot of the bound `unblockDescriptor`. The descriptor must still match
+ * that snapshot: a later descriptor mutation without a new status decision is
+ * not a continuation authority.
+ *
+ * Comment-driven legacy blocks can carry an agent-owned `unblockDescriptor`
+ * when the latest applied decision preserved the prior blocked status
+ * (`prior_status_terminal_preserved`). That compatibility path is intentionally
+ * narrow: it accepts only exact, anchored wait-for-interaction templates that
+ * name this exact interaction (never an arbitrary UUID mentioned in free text),
+ * only for a wake-assignee question created before the block and resolved after
+ * it. Other manual or unrelated blocks stay parked.
  */
 export const AGENT_REPORTED_BLOCKER_REASON_CODES = [
   "current_track_blocker_waiting",
@@ -18,8 +23,10 @@ export const AGENT_REPORTED_BLOCKER_REASON_CODES = [
   "native_environment_blocker_exhausted",
 ] as const;
 
+export const AGENT_PENDING_QUESTION_PROVENANCE = "agent_pending_question";
+
 const PRIOR_STATUS_TERMINAL_PRESERVED = "prior_status_terminal_preserved";
-const UUID_PATTERN = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
+const UUID_EXACT_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export interface AgentBlockingQuestionDecision {
   applicationState?: string | null;
@@ -35,7 +42,9 @@ export interface AgentBlockingQuestionProofInput {
   issueAssigneeAgentId?: string | null;
   issueStatusVersion?: number | string | null;
   blockedTransitionAt?: Date | string | null;
+  interactionCreatedAt?: Date | string | null;
   interactionResolvedAt?: Date | string | null;
+  interactionContinuationPolicy?: string | null;
   unblockDescriptor?: unknown;
   decision?: AgentBlockingQuestionDecision | null;
 }
@@ -69,7 +78,42 @@ function timestampMs(value: unknown): number | null {
   return null;
 }
 
-function agentDescriptorNamesOnlyInteraction(
+function oneInteractionId(value: unknown): string | null {
+  if (!Array.isArray(value) || value.length !== 1) return null;
+  const [id] = value;
+  return typeof id === "string" && UUID_EXACT_PATTERN.test(id) ? id.toLowerCase() : null;
+}
+
+function canonicalValue(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalValue).join(",")}]`;
+  if (value && typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    return `{${Object.keys(record)
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${canonicalValue(record[key])}`)
+      .join(",")}}`;
+  }
+  return JSON.stringify(value);
+}
+
+function sameDescriptor(live: unknown, snapshot: unknown): boolean {
+  const liveRecord = object(live);
+  const snapshotRecord = object(snapshot);
+  if (typeof liveRecord.action !== "string" || typeof snapshotRecord.action !== "string") return false;
+  if (liveRecord.owner === undefined || snapshotRecord.owner === undefined) return false;
+  return canonicalValue(liveRecord) === canonicalValue(snapshotRecord);
+}
+
+function escapeRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Exact legacy templates only. These are anchored so free-form text such as
+ * "do not wait for interaction <id>; wait for an external dependency" is never
+ * treated as an awaited question.
+ */
+function legacyCanonicalWaitDescriptor(
   descriptor: unknown,
   agentId: string,
   interactionId: string,
@@ -77,10 +121,12 @@ function agentDescriptorNamesOnlyInteraction(
   const value = object(descriptor);
   const owner = object(value.owner);
   if (owner.agentId !== agentId || typeof value.action !== "string") return false;
-  const namedIds = new Set(
-    (value.action.match(UUID_PATTERN) ?? []).map((id) => id.toLowerCase()),
-  );
-  return namedIds.size === 1 && namedIds.has(interactionId.toLowerCase());
+  const id = escapeRegex(interactionId);
+  const templates = [
+    new RegExp(`^Wait for (?:the )?(?:owner's |user's )?answer to interaction ${id}(?: on [A-Z][A-Z0-9]+-[0-9]+)?\\.?$`, "i"),
+    new RegExp(`^Ждать ответа [^\\n]{1,160} \\(interaction ${id}\\): [^\\n]{1,500}$`, "u"),
+  ];
+  return templates.some((template) => template.test(value.action));
 }
 
 export function hasAgentBlockingQuestionProof(input: AgentBlockingQuestionProofInput): boolean {
@@ -102,27 +148,38 @@ export function hasAgentBlockingQuestionProof(input: AgentBlockingQuestionProofI
     return false;
   }
   const blockedAt = timestampMs(input.blockedTransitionAt);
+  const interactionCreatedAt = timestampMs(input.interactionCreatedAt);
   const resolvedAt = timestampMs(input.interactionResolvedAt);
-  if (blockedAt === null || resolvedAt === null || resolvedAt < blockedAt) {
+  if (
+    blockedAt === null
+    || interactionCreatedAt === null
+    || resolvedAt === null
+    || interactionCreatedAt > blockedAt
+    || resolvedAt < blockedAt
+  ) {
     return false;
   }
 
   const reasonCode = decision.reasonCode ?? "";
-  const awaitingIds = Array.isArray(decisionJson.awaitingInteractionIds)
-    ? decisionJson.awaitingInteractionIds
-    : [];
-  const recordedAwaitingInteraction =
+  const structuredAwaitingId = oneInteractionId(decisionJson.awaitingInteractionIds);
+  const structuredProof =
     AGENT_REPORTED_BLOCKER_REASON_CODES.includes(
       reasonCode as (typeof AGENT_REPORTED_BLOCKER_REASON_CODES)[number],
     ) &&
-    awaitingIds.includes(input.interactionId);
+    decisionJson.awaitingInteractionProvenance === AGENT_PENDING_QUESTION_PROVENANCE &&
+    structuredAwaitingId === input.interactionId.toLowerCase() &&
+    sameDescriptor(input.unblockDescriptor, decisionJson.unblockDescriptor);
+
   const legacyPreservedDescriptor =
     reasonCode === PRIOR_STATUS_TERMINAL_PRESERVED &&
     decisionJson.statusAction === "preserve" &&
-    agentDescriptorNamesOnlyInteraction(
+    decisionJson.unblockDescriptor == null &&
+    input.interactionContinuationPolicy === "wake_assignee" &&
+    legacyCanonicalWaitDescriptor(
       input.unblockDescriptor,
       input.agentId,
       input.interactionId,
     );
-  return recordedAwaitingInteraction || legacyPreservedDescriptor;
+
+  return structuredProof || legacyPreservedDescriptor;
 }

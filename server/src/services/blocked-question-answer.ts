@@ -15,23 +15,27 @@ const PERSON_RESOLVED_BLOCKER_OWNER_KINDS = ["user", "board", "external", "unspe
 export type AgentBlockingQuestionState = { lastStatusDecisionId: string; statusVersion: number };
 
 export async function questionsAwaitedByAgentBlock(db: Pick<Db, "select">, input: {
-  companyId: string; issueId: string; agentId: string | null | undefined; reasonCode: string | null;
-  toStatus: string; unblockOwner: unknown; blockerOwnerKind?: string;
+  companyId: string; issueId: string; agentId: string | null | undefined; runId: string | null | undefined;
+  reasonCode: string | null; toStatus: string; unblockOwner: unknown; blockerOwnerKind?: string;
 }): Promise<string[]> {
   const personResolves = input.blockerOwnerKind === undefined || BOARD_BOUND_BLOCKER_REASON_CODES.includes(input.reasonCode ?? "")
     ? input.unblockOwner === "board"
     : PERSON_RESOLVED_BLOCKER_OWNER_KINDS.includes(input.blockerOwnerKind);
-  if (!input.agentId || input.toStatus !== "blocked" || !personResolves
+  if (!input.agentId || !input.runId || input.toStatus !== "blocked" || !personResolves
     || !(AGENT_REPORTED_BLOCKER_REASON_CODES as readonly string[]).includes(input.reasonCode ?? "")) return [];
+  // Only a question created by this same run can be the blocker this decision
+  // records. A pending question from another run, or more than one pending
+  // question from this run, is ambiguous and must not be auto-bound.
   const rows = await db.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).where(and(
     eq(issueThreadInteractions.companyId, input.companyId),
     eq(issueThreadInteractions.issueId, input.issueId),
     eq(issueThreadInteractions.createdByAgentId, input.agentId),
+    eq(issueThreadInteractions.sourceRunId, input.runId),
     eq(issueThreadInteractions.status, "pending"),
     isNull(issueThreadInteractions.dismissedAt),
     ordinaryQuestionCondition(),
-  ));
-  return rows.map((row) => row.id).sort();
+  )).limit(2);
+  return rows.length === 1 ? [rows[0]!.id] : [];
 }
 
 export async function agentBlockingQuestionState(db: Pick<Db, "select">, input: {
@@ -47,7 +51,9 @@ export async function agentBlockingQuestionState(db: Pick<Db, "select">, input: 
       issueStatus: issues.status,
       issueAssigneeAgentId: issues.assigneeAgentId,
       blockedTransitionAt: issues.blockedTransitionAt,
+      interactionCreatedAt: issueThreadInteractions.createdAt,
       interactionResolvedAt: issueThreadInteractions.resolvedAt,
+      interactionContinuationPolicy: issueThreadInteractions.continuationPolicy,
       unblockDescriptor: issues.unblockDescriptor,
       applicationState: statusDecisions.applicationState,
       toStatus: statusDecisions.toStatus,
@@ -91,7 +97,9 @@ export async function agentBlockingQuestionState(db: Pick<Db, "select">, input: 
     issueAssigneeAgentId: row.issueAssigneeAgentId,
     issueStatusVersion: Number(row.statusVersion),
     blockedTransitionAt: row.blockedTransitionAt,
+    interactionCreatedAt: row.interactionCreatedAt,
     interactionResolvedAt: row.interactionResolvedAt,
+    interactionContinuationPolicy: row.interactionContinuationPolicy,
     unblockDescriptor: row.unblockDescriptor,
     decision: {
       applicationState: row.applicationState,
