@@ -1,5 +1,7 @@
-import { createReadStream, createWriteStream, existsSync, mkdirSync, readdirSync, statSync, unlinkSync } from "node:fs";
-import { basename, resolve } from "node:path";
+import { constants, createReadStream, createWriteStream, existsSync, unlinkSync } from "node:fs";
+import { lstat, mkdir, open, readFile, readdir, rename, rm, stat, unlink } from "node:fs/promises";
+import { hostname } from "node:os";
+import { basename, dirname, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { spawn } from "node:child_process";
 import { open as openFile } from "node:fs/promises";
@@ -21,6 +23,28 @@ export type RunDatabaseBackupOptions = {
   filenamePrefix?: string;
   connectTimeoutSeconds?: number;
   /**
+   * Keep every backup newer than this many hours. Defaults to
+   * PAPERCLIP_DB_BACKUP_HOURLY_RETENTION_HOURS or 24.
+   */
+  hourlyRetentionHours?: number;
+  /**
+   * IANA time zone for daily, weekly, and monthly calendar buckets. Defaults to
+   * PAPERCLIP_DB_BACKUP_RETENTION_TIMEZONE or UTC.
+   */
+  retentionTimeZone?: string;
+  /**
+   * Extra backup basenames pinned as rollback copies. Defaults to the
+   * comma-separated PAPERCLIP_DB_BACKUP_PINNED_FILES environment variable.
+   */
+  pinnedBackupFiles?: string[];
+  /**
+   * Compute and report the exact prune plan without deleting files. Defaults to
+   * PAPERCLIP_DB_BACKUP_PRUNE_DRY_RUN=true.
+   */
+  pruneDryRun?: boolean;
+  /** Receives the exact prune plan before any file is unlinked. */
+  onPrunePlan?: (plan: BackupPrunePlan) => void | Promise<void>;
+  /**
    * @deprecated Migration-journal schemas are included with the normal backup
    * scope. This option is kept for compatibility and no longer changes backup
    * engine selection.
@@ -33,11 +57,106 @@ export type RunDatabaseBackupOptions = {
   verifyBeforePrune?: (backupFile: string) => Promise<void>;
 };
 
+export type BackupRetentionTier = "hourly" | "daily" | "weekly" | "monthly" | "pinned";
+
+export type BackupPruneEntry = {
+  name: string;
+  path: string;
+  sizeBytes: number;
+  mtime: string;
+  mtimeMs: number;
+  dev: number;
+  inode: number;
+  tier: BackupRetentionTier | null;
+  reason: string;
+};
+
+export type BackupPrunePlan = {
+  generatedAt: string;
+  backupDir: string;
+  filenamePrefix: string;
+  retention: BackupRetentionPolicy;
+  hourlyRetentionHours: number;
+  timeZone: string;
+  dryRun: boolean;
+  pinnedLatestHealthy: string | null;
+  blockedReason: string | null;
+  warnings: string[];
+  keep: BackupPruneEntry[];
+  delete: BackupPruneEntry[];
+  keepCount: number;
+  keepBytes: number;
+  deleteCount: number;
+  deleteBytes: number;
+};
+
+export type PlanDatabaseBackupPruneOptions = {
+  backupDir: string;
+  retention: BackupRetentionPolicy;
+  filenamePrefix?: string;
+  hourlyRetentionHours?: number;
+  retentionTimeZone?: string;
+  now?: Date;
+  pinnedBackupFiles?: string[];
+  /**
+   * A backup file already verified by the caller (for example the archive just
+   * created by runDatabaseBackup). It is pinned as the newest healthy copy
+   * without re-reading the archive.
+   */
+  verifiedBackupFile?: string;
+  dryRun?: boolean;
+};
+
+export type PruneDatabaseBackupsResult = {
+  plan: BackupPrunePlan;
+  prunedCount: number;
+  prunedBytes: number;
+};
+
 export type RunDatabaseBackupResult = {
   backupFile: string;
   sizeBytes: number;
   prunedCount: number;
+  /** Exact retention decision computed after archive verification. */
+  prunePlan?: BackupPrunePlan;
 };
+
+type BackupLockRecord = {
+  version: 1;
+  pid: number;
+  hostname: string;
+  token: string;
+  startedAt: string;
+};
+
+export type BackupLockHandle = {
+  lockPath: string;
+  release: () => Promise<void>;
+};
+
+export class DatabaseBackupLockError extends Error {
+  readonly code = "database_backup_locked";
+  constructor(message: string, readonly lockPath: string) {
+    super(message);
+    this.name = "DatabaseBackupLockError";
+  }
+}
+
+export class BackupArchiveVerificationError extends Error {
+  readonly code = "backup_archive_invalid";
+  constructor(readonly backupName: string, detail: string) {
+    super(`Backup archive ${backupName} failed verification: ${detail}`);
+    this.name = "BackupArchiveVerificationError";
+  }
+}
+
+export class BackupPruneConflictError extends Error {
+  readonly code = "backup_prune_conflict";
+  constructor(message: string) {
+    super(message);
+    this.name = "BackupPruneConflictError";
+  }
+}
 
 export type RunDatabaseRestoreOptions = {
   connectionString: string;
@@ -96,97 +215,744 @@ function timestamp(date: Date = new Date()): string {
   return `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}-${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}`;
 }
 
+function pad2(value: number): string {
+  return String(value).padStart(2, "0");
+}
+
+function normalizePositiveInt(value: unknown, fallback: number): number {
+  const parsed = typeof value === "number" ? value : Number(value);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.max(1, Math.trunc(parsed));
+}
+
+function normalizeHourlyRetentionHours(value?: number): number {
+  const envValue = process.env.PAPERCLIP_DB_BACKUP_HOURLY_RETENTION_HOURS?.trim();
+  const raw = value ?? (envValue ? Number(envValue) : 24);
+  return Math.min(24 * 365, normalizePositiveInt(raw, 24));
+}
+
+function normalizeRetentionPolicy(retention: BackupRetentionPolicy): BackupRetentionPolicy {
+  return {
+    dailyDays: normalizePositiveInt(retention?.dailyDays, 7),
+    weeklyWeeks: normalizePositiveInt(retention?.weeklyWeeks, 4),
+    monthlyMonths: normalizePositiveInt(retention?.monthlyMonths, 1),
+  };
+}
+
+function resolveRetentionTimeZone(timeZone?: string): string {
+  const raw = timeZone ?? process.env.PAPERCLIP_DB_BACKUP_RETENTION_TIMEZONE ?? "UTC";
+  const candidate = raw.trim() || "UTC";
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: candidate }).format(new Date(0));
+    return candidate;
+  } catch {
+    throw new Error(`Invalid backup retention time zone: ${candidate}`);
+  }
+}
+
+function resolvePinnedBackupNames(values?: string[]): Set<string> {
+  const envValues = process.env.PAPERCLIP_DB_BACKUP_PINNED_FILES?.split(",") ?? [];
+  const source = values ?? envValues;
+  return new Set(
+    source
+      .map((value) => basename(value.trim()))
+      .filter((value) => value.length > 0),
+  );
+}
+
+type CalendarDate = { year: number; month: number; day: number };
+
+function calendarDateInZone(date: Date, formatter: Intl.DateTimeFormat): CalendarDate {
+  let year = 0;
+  let month = 0;
+  let day = 0;
+  for (const part of formatter.formatToParts(date)) {
+    if (part.type === "year") year = Number(part.value);
+    else if (part.type === "month") month = Number(part.value);
+    else if (part.type === "day") day = Number(part.value);
+  }
+  return { year, month, day };
+}
+
+function calendarDayKey(parts: CalendarDate): string {
+  return `${String(parts.year).padStart(4, "0")}-${pad2(parts.month)}-${pad2(parts.day)}`;
+}
+
 /**
- * ISO week key for grouping backups by calendar week (ISO 8601).
+ * ISO week key for a local calendar date. The date components are already in
+ * the retention time zone, so calendar math is performed in UTC to avoid
+ * host-timezone dependence.
  */
-function isoWeekKey(date: Date): string {
-  const d = new Date(Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()));
+function isoWeekKey(parts: CalendarDate): string {
+  const d = new Date(Date.UTC(parts.year, parts.month - 1, parts.day));
   d.setUTCDate(d.getUTCDate() + 4 - (d.getUTCDay() || 7));
   const yearStart = new Date(Date.UTC(d.getUTCFullYear(), 0, 1));
   const weekNo = Math.ceil(((d.getTime() - yearStart.getTime()) / 86400000 + 1) / 7);
   return `${d.getUTCFullYear()}-W${String(weekNo).padStart(2, "0")}`;
 }
 
-function monthKey(date: Date): string {
-  return `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, "0")}`;
+function monthKey(parts: CalendarDate): string {
+  return `${String(parts.year).padStart(4, "0")}-${pad2(parts.month)}`;
 }
 
-function monthlyRetentionCutoff(nowMs: number, monthlyMonths: number): number {
-  const months = Math.max(1, monthlyMonths);
-  const now = new Date(nowMs);
-  return Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - months, 1);
+async function syncRegularFile(filePath: string): Promise<void> {
+  const handle = await open(filePath, "r+");
+  try {
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+}
+
+async function syncDirectory(directory: string): Promise<void> {
+  if (process.platform === "win32") return;
+  const handle = await open(directory, "r");
+  try {
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+}
+
+function parseBackupLockRecord(raw: string): BackupLockRecord | null {
+  try {
+    const parsed = JSON.parse(raw) as Partial<BackupLockRecord> | null;
+    if (
+      !parsed
+      || parsed.version !== 1
+      || typeof parsed.pid !== "number"
+      || typeof parsed.hostname !== "string"
+      || typeof parsed.token !== "string"
+      || typeof parsed.startedAt !== "string"
+    ) {
+      return null;
+    }
+    return parsed as BackupLockRecord;
+  } catch {
+    return null;
+  }
+}
+
+async function isBackupLockStale(lockPath: string, now: Date, staleMs: number): Promise<boolean> {
+  let record: BackupLockRecord | null = null;
+  try {
+    record = parseBackupLockRecord(await readFile(lockPath, "utf8"));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
+  }
+  if (record && record.hostname === hostname() && Number.isInteger(record.pid) && record.pid > 0) {
+    try {
+      process.kill(record.pid, 0);
+      return false;
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code === "ESRCH";
+    }
+  }
+  try {
+    const info = await stat(lockPath);
+    if (record?.startedAt) {
+      const startedAt = Date.parse(record.startedAt);
+      if (Number.isFinite(startedAt) && now.getTime() - startedAt > staleMs) return true;
+    }
+    return now.getTime() - info.mtimeMs > staleMs;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT";
+  }
+}
+
+const BACKUP_LOCK_FILENAME = ".paperclip-backup.lock";
+const BACKUP_LOCK_STALE_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Cross-process backup lock inside the backup directory. A backup holds this
+ * lock from before creating temporary files through the prune step. The lock
+ * is removed only if its random token still matches the caller.
+ */
+export async function acquireDatabaseBackupLock(
+  backupDir: string,
+  options: { now?: Date; staleMs?: number } = {},
+): Promise<BackupLockHandle> {
+  const directory = resolve(backupDir);
+  await mkdir(directory, { recursive: true });
+  const lockPath = resolve(directory, BACKUP_LOCK_FILENAME);
+  const token = randomUUID();
+  const record: BackupLockRecord = {
+    version: 1,
+    pid: process.pid,
+    hostname: hostname(),
+    token,
+    startedAt: (options.now ?? new Date()).toISOString(),
+  };
+  const payload = JSON.stringify(record);
+  const staleMs = options.staleMs ?? BACKUP_LOCK_STALE_MS;
+  let staleRemovalAttempted = false;
+
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      const handle = await open(
+        lockPath,
+        constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+        0o600,
+      );
+      try {
+        await handle.writeFile(payload, "utf8");
+        await handle.sync();
+      } finally {
+        await handle.close();
+      }
+      await syncDirectory(directory).catch(() => {});
+      return {
+        lockPath,
+        release: async () => {
+          try {
+            const current = parseBackupLockRecord(await readFile(lockPath, "utf8"));
+            if (current?.token !== token) return;
+            await unlink(lockPath);
+            await syncDirectory(directory).catch(() => {});
+          } catch {
+            // Best-effort release: an absent or unreadable lock cannot be
+            // proven to be ours, and release must not mask the backup result.
+          }
+        },
+      };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      const now = options.now ?? new Date();
+      if (!staleRemovalAttempted && await isBackupLockStale(lockPath, now, staleMs)) {
+        staleRemovalAttempted = true;
+        await unlink(lockPath).catch((unlinkError: NodeJS.ErrnoException) => {
+          if (unlinkError.code !== "ENOENT") throw unlinkError;
+        });
+        continue;
+      }
+      let owner: BackupLockRecord | null = null;
+      try {
+        owner = parseBackupLockRecord(await readFile(lockPath, "utf8"));
+      } catch {
+        // An unreadable lock is reported as held.
+      }
+      const ownerLabel = owner
+        ? ` (pid ${owner.pid} on ${owner.hostname}, started ${owner.startedAt})`
+        : "";
+      throw new DatabaseBackupLockError(`Database backup lock is already held${ownerLabel}`, lockPath);
+    }
+  }
+  throw new DatabaseBackupLockError("Could not acquire database backup lock", lockPath);
 }
 
 /**
- * Tiered backup pruning:
- * - Daily tier: keep ALL backups from the last `dailyDays` days
- * - Weekly tier: keep the NEWEST backup per calendar week for `weeklyWeeks` weeks
- * - Monthly tier: keep the NEWEST backup per calendar month for `monthlyMonths` months
- * - Everything else is deleted
+ * Verify that an archive is a readable gzip stream (or a non-empty plain SQL
+ * file) containing at least one non-whitespace byte. This reads the complete
+ * archive so the gzip trailer/CRC is checked before publishing or pinning it.
  */
-function pruneOldBackups(backupDir: string, retention: BackupRetentionPolicy, filenamePrefix: string): number {
-  if (!existsSync(backupDir)) return 0;
+export async function verifyDatabaseBackupArchive(
+  filePath: string,
+  displayName = basename(filePath),
+): Promise<{ sizeBytes: number; uncompressedBytes: number }> {
+  let handle: Awaited<ReturnType<typeof open>>;
+  try {
+    handle = await open(filePath, constants.O_RDONLY | constants.O_NOFOLLOW);
+    const info = await handle.stat();
+    if (!info.isFile()) throw new Error("not a regular file");
+    if (info.size === 0) throw new Error("file is empty");
+  } catch (error) {
+    throw new BackupArchiveVerificationError(
+      displayName,
+      error instanceof Error ? error.message : String(error),
+    );
+  }
 
-  const now = Date.now();
-  const dailyCutoff = now - Math.max(1, retention.dailyDays) * 24 * 60 * 60 * 1000;
-  const weeklyCutoff = now - Math.max(1, retention.weeklyWeeks) * 7 * 24 * 60 * 60 * 1000;
-  const monthlyCutoff = monthlyRetentionCutoff(now, retention.monthlyMonths);
+  let rawStream: ReturnType<typeof handle.createReadStream> | null = null;
+  let gunzipStream: ReturnType<typeof createGunzip> | null = null;
+  let uncompressedBytes = 0;
+  let hasSqlContent = false;
+  try {
+    rawStream = handle.createReadStream({ autoClose: false });
+    let stream: AsyncIterable<Buffer | string> = rawStream;
+    if (filePath.endsWith(".gz")) {
+      gunzipStream = createGunzip();
+      stream = rawStream.pipe(gunzipStream);
+    }
+    for await (const chunk of stream) {
+      const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      uncompressedBytes += buffer.length;
+      if (!hasSqlContent) {
+        for (const byte of buffer) {
+          if (byte > 32) {
+            hasSqlContent = true;
+            break;
+          }
+        }
+      }
+    }
+    if (!hasSqlContent) throw new Error("archive contains no SQL");
+    const sizeBytes = (await handle.stat()).size;
+    return { sizeBytes, uncompressedBytes };
+  } catch (error) {
+    if (error instanceof BackupArchiveVerificationError) throw error;
+    throw new BackupArchiveVerificationError(
+      displayName,
+      error instanceof Error ? error.message : String(error),
+    );
+  } finally {
+    gunzipStream?.destroy();
+    rawStream?.destroy();
+    await handle.close().catch(() => {});
+  }
+}
 
-  type BackupEntry = { name: string; fullPath: string; mtimeMs: number };
-  const entries: BackupEntry[] = [];
+type PlanEntryInternal = {
+  name: string;
+  path: string;
+  sizeBytes: number;
+  mtimeMs: number;
+  dev: number;
+  inode: number;
+  keep: boolean;
+  tier: BackupRetentionTier | null;
+  reason: string;
+};
 
-  for (const name of readdirSync(backupDir)) {
+function toPublicPlanEntry(entry: PlanEntryInternal): BackupPruneEntry {
+  return {
+    name: entry.name,
+    path: entry.path,
+    sizeBytes: entry.sizeBytes,
+    mtime: new Date(entry.mtimeMs).toISOString(),
+    mtimeMs: entry.mtimeMs,
+    dev: entry.dev,
+    inode: entry.inode,
+    tier: entry.tier,
+    reason: entry.reason,
+  };
+}
+
+function buildBackupPrunePlan(input: {
+  backupDir: string;
+  filenamePrefix: string;
+  retention: BackupRetentionPolicy;
+  hourlyRetentionHours: number;
+  timeZone: string;
+  dryRun: boolean;
+  pinnedLatestHealthy: string | null;
+  blockedReason: string | null;
+  warnings: string[];
+  entries: PlanEntryInternal[];
+  now: Date;
+}): BackupPrunePlan {
+  const keep: BackupPruneEntry[] = [];
+  const remove: BackupPruneEntry[] = [];
+  for (const entry of input.entries) {
+    const publicEntry = toPublicPlanEntry(entry);
+    if (entry.keep) keep.push(publicEntry);
+    else remove.push(publicEntry);
+  }
+  return {
+    generatedAt: input.now.toISOString(),
+    backupDir: input.backupDir,
+    filenamePrefix: input.filenamePrefix,
+    retention: input.retention,
+    hourlyRetentionHours: input.hourlyRetentionHours,
+    timeZone: input.timeZone,
+    dryRun: input.dryRun,
+    pinnedLatestHealthy: input.pinnedLatestHealthy,
+    blockedReason: input.blockedReason,
+    warnings: input.warnings,
+    keep,
+    delete: remove,
+    keepCount: keep.length,
+    keepBytes: keep.reduce((total, entry) => total + entry.sizeBytes, 0),
+    deleteCount: remove.length,
+    deleteBytes: remove.reduce((total, entry) => total + entry.sizeBytes, 0),
+  };
+}
+
+/**
+ * Multi-tier database backup retention:
+ * - Hourly: keep every backup newer than `hourlyRetentionHours` (default 24).
+ * - Daily: keep one backup per local calendar day older than the hourly
+ *   window, for `dailyDays` available days (sparse days do not empty the tier).
+ * - Weekly: keep one backup per ISO week older than the oldest daily point,
+ *   for `weeklyWeeks` available weeks.
+ * - Monthly: keep one backup per calendar month older than the oldest weekly
+ *   point, for `monthlyMonths` available months.
+ * - Everything else is a deletion candidate.
+ *
+ * The newest healthy archive is always pinned. A newer archive that fails
+ * gzip/SQL verification blocks all deletions so a broken backup cannot cause
+ * older recovery points to be pruned. Calendar buckets use an IANA time zone
+ * (UTC by default) and are based on file mtime, not the filename text.
+ */
+export async function planDatabaseBackupPrune(
+  options: PlanDatabaseBackupPruneOptions,
+): Promise<BackupPrunePlan> {
+  const backupDir = resolve(options.backupDir);
+  const filenamePrefix = options.filenamePrefix ?? "paperclip";
+  const retention = normalizeRetentionPolicy(options.retention);
+  const hourlyRetentionHours = normalizeHourlyRetentionHours(options.hourlyRetentionHours);
+  const timeZone = resolveRetentionTimeZone(options.retentionTimeZone);
+  const now = options.now ?? new Date(Date.now());
+  const nowMs = now.getTime();
+  const dryRun = options.dryRun === true;
+  const warnings: string[] = [];
+  const pinnedNames = resolvePinnedBackupNames(options.pinnedBackupFiles);
+
+  let names: string[];
+  try {
+    names = await readdir(backupDir);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return buildBackupPrunePlan({
+        backupDir,
+        filenamePrefix,
+        retention,
+        hourlyRetentionHours,
+        timeZone,
+        dryRun,
+        pinnedLatestHealthy: null,
+        blockedReason: null,
+        warnings,
+        entries: [],
+        now,
+      });
+    }
+    throw error;
+  }
+
+  const entries: PlanEntryInternal[] = [];
+  for (const name of names) {
     if (!name.startsWith(`${filenamePrefix}-`)) continue;
     if (!name.endsWith(".sql") && !name.endsWith(".sql.gz")) continue;
     const fullPath = resolve(backupDir, name);
-    const stat = statSync(fullPath);
-    entries.push({ name, fullPath, mtimeMs: stat.mtimeMs });
+    let info;
+    try {
+      info = await lstat(fullPath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+      throw error;
+    }
+    if (info.isSymbolicLink() || !info.isFile()) {
+      warnings.push(`skipped_unsafe_entry:${name}`);
+      continue;
+    }
+    entries.push({
+      name,
+      path: fullPath,
+      sizeBytes: info.size,
+      mtimeMs: info.mtimeMs,
+      dev: info.dev,
+      inode: info.ino,
+      keep: false,
+      tier: null,
+      reason: "beyond_retention",
+    });
   }
 
-  // Sort newest first so the first entry per week/month bucket is the one we keep
-  entries.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  entries.sort((a, b) => b.mtimeMs - a.mtimeMs || b.name.localeCompare(a.name));
 
-  const keepWeekBuckets = new Set<string>();
-  const keepMonthBuckets = new Set<string>();
-  const toDelete: string[] = [];
+  let pinnedLatest: PlanEntryInternal | null = null;
+  let blockedReason: string | null = null;
+  for (const pinnedName of pinnedNames) {
+    if (!entries.some((entry) => entry.name === pinnedName)) {
+      warnings.push(`pinned_backup_not_found:${pinnedName}`);
+    }
+  }
+  const verifiedPath = options.verifiedBackupFile ? resolve(options.verifiedBackupFile) : null;
+  if (verifiedPath) {
+    pinnedLatest = entries.find((entry) => entry.path === verifiedPath) ?? null;
+    if (!pinnedLatest) warnings.push(`verified_backup_not_in_directory:${basename(verifiedPath)}`);
+  }
 
+  if (!pinnedLatest && entries.length > 0) {
+    let sawUnhealthyNewer = false;
+    for (const entry of entries) {
+      try {
+        await verifyDatabaseBackupArchive(entry.path);
+        pinnedLatest = entry;
+        break;
+      } catch (error) {
+        sawUnhealthyNewer = true;
+        warnings.push(
+          `archive_invalid:${entry.name}:${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
+    if (sawUnhealthyNewer) {
+      blockedReason = pinnedLatest
+        ? "newest_backup_failed_verification"
+        : "no_healthy_backup";
+    }
+  }
+
+  // Explicit rollback pins must themselves verify before older recovery
+  // points can be pruned. The newest healthy archive was already verified
+  // above (or by the caller for verifiedBackupFile).
   for (const entry of entries) {
-    // Daily tier — keep everything within dailyDays
-    if (entry.mtimeMs >= dailyCutoff) continue;
-
-    const date = new Date(entry.mtimeMs);
-    const week = isoWeekKey(date);
-    const month = monthKey(date);
-
-    // Weekly tier — keep newest per calendar week
-    if (entry.mtimeMs >= weeklyCutoff) {
-      if (keepWeekBuckets.has(week)) {
-        toDelete.push(entry.fullPath);
-      } else {
-        keepWeekBuckets.add(week);
-      }
-      continue;
+    if (!pinnedNames.has(entry.name) || pinnedLatest?.name === entry.name) continue;
+    try {
+      await verifyDatabaseBackupArchive(entry.path);
+    } catch (error) {
+      blockedReason ??= "pinned_backup_failed_verification";
+      warnings.push(
+        `pinned_archive_invalid:${entry.name}:${error instanceof Error ? error.message : String(error)}`,
+      );
     }
-
-    // Monthly tier — keep newest per calendar month
-    if (entry.mtimeMs >= monthlyCutoff) {
-      if (keepMonthBuckets.has(month)) {
-        toDelete.push(entry.fullPath);
-      } else {
-        keepMonthBuckets.add(month);
-      }
-      continue;
-    }
-
-    // Beyond all retention tiers — delete
-    toDelete.push(entry.fullPath);
   }
 
-  for (const filePath of toDelete) {
-    unlinkSync(filePath);
+  const markRollbackPins = () => {
+    for (const entry of entries) {
+      if (pinnedNames.has(entry.name)) {
+        entry.keep = true;
+        entry.tier = "pinned";
+        entry.reason = "pinned_rollback";
+      }
+    }
+    if (pinnedLatest) {
+      pinnedLatest.keep = true;
+      pinnedLatest.tier = "pinned";
+      pinnedLatest.reason = "pinned_latest_healthy";
+    }
+  };
+
+  if (blockedReason) {
+    for (const entry of entries) {
+      entry.keep = true;
+      entry.tier = null;
+      entry.reason = `blocked:${blockedReason}`;
+    }
+    markRollbackPins();
+    return buildBackupPrunePlan({
+      backupDir,
+      filenamePrefix,
+      retention,
+      hourlyRetentionHours,
+      timeZone,
+      dryRun,
+      pinnedLatestHealthy: pinnedLatest?.name ?? null,
+      blockedReason,
+      warnings,
+      entries,
+      now,
+    });
   }
 
-  return toDelete.length;
+  if (entries.length === 0) {
+    return buildBackupPrunePlan({
+      backupDir,
+      filenamePrefix,
+      retention,
+      hourlyRetentionHours,
+      timeZone,
+      dryRun,
+      pinnedLatestHealthy: null,
+      blockedReason: null,
+      warnings,
+      entries,
+      now,
+    });
+  }
+
+  const formatter = new Intl.DateTimeFormat("en-CA", {
+    timeZone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  });
+  const hourlyCutoffMs = nowMs - hourlyRetentionHours * 60 * 60 * 1000;
+  const older: PlanEntryInternal[] = [];
+  for (const entry of entries) {
+    if (entry.mtimeMs >= hourlyCutoffMs) {
+      entry.keep = true;
+      entry.tier = "hourly";
+      entry.reason = `last_${hourlyRetentionHours}h_hourly`;
+    } else {
+      older.push(entry);
+    }
+  }
+
+  const buckets = new Map<PlanEntryInternal, { day: string; week: string; month: string }>();
+  for (const entry of older) {
+    const calendar = calendarDateInZone(new Date(entry.mtimeMs), formatter);
+    buckets.set(entry, {
+      day: calendarDayKey(calendar),
+      week: isoWeekKey(calendar),
+      month: monthKey(calendar),
+    });
+  }
+
+  // Daily tier: one newest backup per available local day older than the
+  // hourly window. Sparse days simply continue to the previous available day.
+  const dailySeen = new Set<string>();
+  let lastDailyIndex = -1;
+  for (let index = 0; index < older.length && dailySeen.size < retention.dailyDays; index += 1) {
+    const entry = older[index]!;
+    const bucket = buckets.get(entry)!;
+    if (dailySeen.has(bucket.day)) continue;
+    dailySeen.add(bucket.day);
+    entry.keep = true;
+    entry.tier = "daily";
+    entry.reason = `daily_point:${bucket.day}`;
+    lastDailyIndex = index;
+  }
+
+  // Weekly tier: one newest backup per available ISO week older than the
+  // oldest retained daily point.
+  const weeklySeen = new Set<string>();
+  let lastWeeklyIndex = lastDailyIndex;
+  if (lastDailyIndex >= 0) {
+    weeklySeen.add(buckets.get(older[lastDailyIndex]!)!.week);
+    let weeklyAdded = 0;
+    for (let index = lastDailyIndex + 1; index < older.length && weeklyAdded < retention.weeklyWeeks; index += 1) {
+      const entry = older[index]!;
+      const bucket = buckets.get(entry)!;
+      if (weeklySeen.has(bucket.week)) continue;
+      weeklySeen.add(bucket.week);
+      entry.keep = true;
+      entry.tier = "weekly";
+      entry.reason = `weekly_point:${bucket.week}`;
+      weeklyAdded += 1;
+      lastWeeklyIndex = index;
+    }
+  }
+
+  // Monthly tier: one newest backup per available calendar month older than
+  // the oldest retained weekly point.
+  if (lastWeeklyIndex >= 0) {
+    const monthlySeen = new Set<string>();
+    monthlySeen.add(buckets.get(older[lastWeeklyIndex]!)!.month);
+    let monthlyAdded = 0;
+    for (let index = lastWeeklyIndex + 1; index < older.length && monthlyAdded < retention.monthlyMonths; index += 1) {
+      const entry = older[index]!;
+      const bucket = buckets.get(entry)!;
+      if (monthlySeen.has(bucket.month)) continue;
+      monthlySeen.add(bucket.month);
+      entry.keep = true;
+      entry.tier = "monthly";
+      entry.reason = `monthly_point:${bucket.month}`;
+      monthlyAdded += 1;
+    }
+  }
+
+  markRollbackPins();
+
+  return buildBackupPrunePlan({
+    backupDir,
+    filenamePrefix,
+    retention,
+    hourlyRetentionHours,
+    timeZone,
+    dryRun,
+    pinnedLatestHealthy: pinnedLatest?.name ?? null,
+    blockedReason,
+    warnings,
+    entries,
+    now,
+  });
+}
+
+async function applyPlannedBackupDeletions(
+  plan: BackupPrunePlan,
+): Promise<{ prunedCount: number; prunedBytes: number }> {
+  if (plan.delete.length === 0) return { prunedCount: 0, prunedBytes: 0 };
+
+  // Revalidate every path before deleting anything. If the directory changed
+  // after planning (or a file was replaced), abort with zero deletions.
+  for (const entry of plan.delete) {
+    let current;
+    try {
+      current = await lstat(entry.path);
+    } catch (error) {
+      throw new BackupPruneConflictError(
+        `Backup prune candidate disappeared before deletion: ${entry.name}`,
+      );
+    }
+    if (
+      current.isSymbolicLink()
+      || !current.isFile()
+      || current.dev !== entry.dev
+      || current.ino !== entry.inode
+      || current.size !== entry.sizeBytes
+      || current.mtimeMs !== entry.mtimeMs
+    ) {
+      throw new BackupPruneConflictError(
+        `Backup prune candidate changed before deletion: ${entry.name}`,
+      );
+    }
+  }
+
+  let prunedCount = 0;
+  let prunedBytes = 0;
+  for (const entry of plan.delete) {
+    try {
+      await unlink(entry.path);
+      prunedCount += 1;
+      prunedBytes += entry.sizeBytes;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+      throw error;
+    }
+  }
+  return { prunedCount, prunedBytes };
+}
+
+async function executeBackupPrunePlan(
+  options: PlanDatabaseBackupPruneOptions,
+  onPlan?: (plan: BackupPrunePlan) => void | Promise<void>,
+): Promise<PruneDatabaseBackupsResult> {
+  const plan = await planDatabaseBackupPrune(options);
+  await onPlan?.(plan);
+  if (options.dryRun || plan.blockedReason) {
+    return { plan, prunedCount: 0, prunedBytes: 0 };
+  }
+  const applied = await applyPlannedBackupDeletions(plan);
+  return { plan, ...applied };
+}
+
+/**
+ * Compute and optionally apply a multi-tier backup retention plan. A dry run
+ * never takes the lock or modifies the backup directory. A real run holds the
+ * cross-process backup lock through planning, revalidation and unlinking.
+ */
+export async function pruneDatabaseBackups(
+  options: PlanDatabaseBackupPruneOptions,
+): Promise<PruneDatabaseBackupsResult> {
+  if (options.dryRun) {
+    return executeBackupPrunePlan({ ...options, dryRun: true });
+  }
+  const lock = await acquireDatabaseBackupLock(options.backupDir);
+  try {
+    return await executeBackupPrunePlan({ ...options, dryRun: false });
+  } finally {
+    await lock.release();
+  }
+}
+
+function allocateBackupPaths(
+  backupDir: string,
+  filenamePrefix: string,
+  checkpointSuffix: string,
+): { sqlFile: string; backupFile: string; tempSqlFile: string; tempBackupFile: string } {
+  const token = `${process.pid}-${randomUUID()}`;
+  const tempSqlFile = resolve(backupDir, `.paperclip-backup-tmp-${token}.sql`);
+  const tempBackupFile = resolve(backupDir, `.paperclip-backup-tmp-${token}.sql.gz`);
+  let base = `${filenamePrefix}-${timestamp()}${checkpointSuffix}`;
+  let sqlFile = resolve(backupDir, `${base}.sql`);
+  let backupFile = `${sqlFile}.gz`;
+  if (existsSync(backupFile) || existsSync(sqlFile)) {
+    base = `${base}-${randomUUID()}`;
+    sqlFile = resolve(backupDir, `${base}.sql`);
+    backupFile = `${sqlFile}.gz`;
+  }
+  return { sqlFile, backupFile, tempSqlFile, tempBackupFile };
+}
+
+async function publishVerifiedBackup(tempBackupFile: string, backupFile: string): Promise<number> {
+  await syncRegularFile(tempBackupFile);
+  await verifyDatabaseBackupArchive(tempBackupFile, basename(backupFile));
+  const sizeBytes = (await stat(tempBackupFile)).size;
+  await rename(tempBackupFile, backupFile);
+  await syncDirectory(dirname(backupFile));
+  return sizeBytes;
 }
 
 function formatBackupSize(sizeBytes: number): string {
@@ -532,6 +1298,15 @@ export function createBufferedTextFileWriter(filePath: string, maxBufferedBytes 
 }
 
 export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise<RunDatabaseBackupResult> {
+  const lock = await acquireDatabaseBackupLock(opts.backupDir);
+  try {
+    return await runDatabaseBackupLocked(opts);
+  } finally {
+    await lock.release();
+  }
+}
+
+async function runDatabaseBackupLocked(opts: RunDatabaseBackupOptions): Promise<RunDatabaseBackupResult> {
   const filenamePrefix = opts.filenamePrefix ?? "paperclip";
   const retention = opts.retention;
   const connectTimeout = Math.max(1, Math.trunc(opts.connectTimeoutSeconds ?? 5));
@@ -547,13 +1322,39 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
     sqlClosed = true;
     await sql.end();
   };
-  mkdirSync(opts.backupDir, { recursive: true });
   // Initial and final sleep checks can run within the same second. A failed
   // second checkpoint must never overwrite the first verified recovery point.
   const checkpointSuffix = opts.verifyBeforePrune ? `-${randomUUID()}` : "";
-  const sqlFile = resolve(opts.backupDir, `${filenamePrefix}-${timestamp()}${checkpointSuffix}.sql`);
-  const backupFile = `${sqlFile}.gz`;
-  const writer = createBufferedTextFileWriter(sqlFile);
+  const {
+    backupFile,
+    tempSqlFile,
+    tempBackupFile,
+  } = allocateBackupPaths(opts.backupDir, filenamePrefix, checkpointSuffix);
+  const writer = createBufferedTextFileWriter(tempSqlFile);
+  let committed = false;
+  const finalizeBackup = async (): Promise<RunDatabaseBackupResult> => {
+    const sizeBytes = await publishVerifiedBackup(tempBackupFile, backupFile);
+    await opts.verifyBeforePrune?.(backupFile);
+    committed = true;
+    const pruneDryRun = opts.pruneDryRun
+      ?? process.env.PAPERCLIP_DB_BACKUP_PRUNE_DRY_RUN === "true";
+    const prune = await executeBackupPrunePlan({
+      backupDir: opts.backupDir,
+      filenamePrefix,
+      retention,
+      hourlyRetentionHours: opts.hourlyRetentionHours,
+      retentionTimeZone: opts.retentionTimeZone,
+      pinnedBackupFiles: opts.pinnedBackupFiles,
+      verifiedBackupFile: backupFile,
+      dryRun: pruneDryRun,
+    }, opts.onPrunePlan);
+    return {
+      backupFile,
+      sizeBytes,
+      prunedCount: prune.prunedCount,
+      prunePlan: prune.plan,
+    };
+  };
 
   try {
     if (backupEngine === "pg_dump" || (backupEngine === "auto" && canUsePgDump)) {
@@ -563,14 +1364,12 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
         await closeSql();
         await runPgDumpBackup({
           connectionString: opts.connectionString,
-          backupFile,
+          backupFile: tempBackupFile,
           connectTimeout,
         });
         dumped = true;
       } catch (error) {
-        if (existsSync(backupFile)) {
-          try { unlinkSync(backupFile); } catch { /* ignore */ }
-        }
+        await rm(tempBackupFile, { force: true }).catch(() => {});
         if (backupEngine === "pg_dump") {
           throw error;
         }
@@ -583,10 +1382,7 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
         // pg_dump succeeds, archive verification or persistence failures
         // must retain their original error and must not reuse a closed writer.
         await writer.abort();
-        const sizeBytes = statSync(backupFile).size;
-        await opts.verifyBeforePrune?.(backupFile);
-        const prunedCount = pruneOldBackups(opts.backupDir, retention, filenamePrefix);
-        return { backupFile, sizeBytes, prunedCount };
+        return await finalizeBackup();
       }
     }
 
@@ -1067,28 +1863,21 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
 
     await writer.close();
 
-    // Compress the SQL file with gzip
-    const sqlReadStream = createReadStream(sqlFile);
-    const gzWriteStream = createWriteStream(backupFile);
+    // Compress the temporary SQL file, verify the archive, then atomically
+    // publish the final .sql.gz name. Partial files never match the backup
+    // filename prefix and are never visible to retention.
+    const sqlReadStream = createReadStream(tempSqlFile);
+    const gzWriteStream = createWriteStream(tempBackupFile);
     await pipeline(sqlReadStream, createGzip(), gzWriteStream);
-    unlinkSync(sqlFile);
+    await rm(tempSqlFile, { force: true });
 
-    const sizeBytes = statSync(backupFile).size;
-    await opts.verifyBeforePrune?.(backupFile);
-    const prunedCount = pruneOldBackups(opts.backupDir, retention, filenamePrefix);
-
-    return {
-      backupFile,
-      sizeBytes,
-      prunedCount,
-    };
+    return await finalizeBackup();
   } catch (error) {
     await writer.abort();
-    if (existsSync(backupFile)) {
-      try { unlinkSync(backupFile); } catch { /* ignore */ }
-    }
-    if (existsSync(sqlFile)) {
-      try { unlinkSync(sqlFile); } catch { /* ignore */ }
+    await rm(tempBackupFile, { force: true }).catch(() => {});
+    await rm(tempSqlFile, { force: true }).catch(() => {});
+    if (!committed && existsSync(backupFile)) {
+      await rm(backupFile, { force: true }).catch(() => {});
     }
     throw error;
   } finally {

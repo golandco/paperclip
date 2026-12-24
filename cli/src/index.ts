@@ -188,8 +188,13 @@ program
   .option("-c, --config <path>", "Path to config file")
   .option("-d, --data-dir <path>", DATA_DIR_OPTION_HELP)
   .option("--dir <path>", "Backup output directory (overrides config)")
-  .option("--retention-days <days>", "Retention window used for pruning", (value) => Number(value))
+  .option("--retention-days <days>", "Number of daily retention points (and kept backup days)", (value) => Number(value))
   .option("--filename-prefix <prefix>", "Backup filename prefix", "paperclip")
+  .option("--hourly-hours <hours>", "Hours of hourly backups to keep (default 24 or PAPERCLIP_DB_BACKUP_HOURLY_RETENTION_HOURS)", (value) => Number(value))
+  .option("--time-zone <zone>", "IANA time zone for daily/weekly/monthly retention buckets (default UTC)")
+  .option("--pin <file>", "Backup filename to pin as a rollback copy (repeatable)", (value: string, previous: string[] = []) => [...previous, value], [])
+  .option("--prune-preview", "Print the exact retention prune plan and bytes without creating or deleting backups")
+  .option("--prune-dry-run", "Create a backup but only report the prune plan; delete nothing")
   .option("--json", "Print backup metadata as JSON")
   .action(async (opts) => {
     await dbBackupCommand(opts);

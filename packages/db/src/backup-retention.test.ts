@@ -1,0 +1,395 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { gzipSync } from "node:zlib";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  acquireDatabaseBackupLock,
+  BackupArchiveVerificationError,
+  DatabaseBackupLockError,
+  planDatabaseBackupPrune,
+  pruneDatabaseBackups,
+  verifyDatabaseBackupArchive,
+} from "./backup-lib.js";
+
+const directories: string[] = [];
+
+function tempDir(): string {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "paperclip-backup-retention-"));
+  directories.push(directory);
+  return directory;
+}
+
+afterEach(() => {
+  while (directories.length > 0) {
+    fs.rmSync(directories.pop()!, { recursive: true, force: true });
+  }
+});
+
+function writeBackup(
+  directory: string,
+  name: string,
+  isoTime: string,
+  content = "SELECT 1;\n",
+): { name: string; path: string; sizeBytes: number } {
+  const fileName = `paperclip-${name}.sql.gz`;
+  const filePath = path.join(directory, fileName);
+  const archive = gzipSync(content);
+  fs.writeFileSync(filePath, archive);
+  const mtime = new Date(isoTime);
+  fs.utimesSync(filePath, mtime, mtime);
+  return { name: fileName, path: filePath, sizeBytes: archive.length };
+}
+
+const compactGrid = { dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 1 };
+
+describe("database backup retention planning", () => {
+  it("keeps 24 hourly backups, 7 daily points, 4 weekly points and 1 monthly point (36 steady-state files)", async () => {
+    const directory = tempDir();
+    const now = new Date("2026-12-24T14:30:00Z");
+    const HOUR_MS = 60 * 60 * 1000;
+    const DAY_MS = 24 * HOUR_MS;
+    const stamp = (ms: number) => new Date(ms).toISOString().replace(/[-:]/g, "").replace("T", "-").slice(0, 19);
+    const writeAt = (ms: number, suffix: string) => writeBackup(directory, `${stamp(ms)}-${suffix}`, new Date(ms).toISOString());
+    let newestName = "";
+
+    // 24 hourly backups inside the 24h window (newest becomes the pinned point).
+    for (let hour = 0; hour < 24; hour += 1) {
+      const file = writeAt(now.getTime() - 4 * 60_000 - hour * HOUR_MS, "hourly");
+      if (hour === 0) newestName = file.name;
+    }
+    // 7 daily points with one same-day duplicate each.
+    for (let day = 2; day <= 8; day += 1) {
+      const primary = now.getTime() - day * DAY_MS;
+      writeAt(primary, "daily");
+      writeAt(primary - HOUR_MS, "daily-duplicate");
+    }
+    // 4 weekly points on distinct ISO weeks with one duplicate each.
+    for (let week = 0; week < 4; week += 1) {
+      const primary = now.getTime() - (17 + week * 9) * DAY_MS;
+      writeAt(primary, "weekly");
+      writeAt(primary - 2 * HOUR_MS, "weekly-duplicate");
+    }
+    // 1 monthly point with a duplicate in the same month.
+    const monthly = now.getTime() - 80 * DAY_MS;
+    writeAt(monthly, "monthly");
+    writeAt(monthly - 2 * HOUR_MS, "monthly-duplicate");
+
+    const totalFiles = 24 + 14 + 8 + 2;
+    const plan = await planDatabaseBackupPrune({
+      backupDir: directory,
+      retention: compactGrid,
+      hourlyRetentionHours: 24,
+      now,
+      dryRun: true,
+    });
+
+    expect(plan.blockedReason).toBeNull();
+    expect(plan.pinnedLatestHealthy).toBe(newestName);
+    expect(plan.keepCount).toBe(36);
+    expect(plan.deleteCount).toBe(totalFiles - 36);
+    expect(plan.keep.filter((entry) => entry.tier === "hourly")).toHaveLength(23);
+    expect(plan.keep.filter((entry) => entry.tier === "daily")).toHaveLength(7);
+    expect(plan.keep.filter((entry) => entry.tier === "weekly")).toHaveLength(4);
+    expect(plan.keep.filter((entry) => entry.tier === "monthly")).toHaveLength(1);
+    expect(plan.keep.filter((entry) => entry.tier === "pinned")).toHaveLength(1);
+    expect(plan.keepBytes + plan.deleteBytes).toBe(
+      plan.keep.reduce((sum, entry) => sum + entry.sizeBytes, 0)
+        + plan.delete.reduce((sum, entry) => sum + entry.sizeBytes, 0),
+    );
+    expect(plan.delete.every((entry) => entry.reason === "beyond_retention")).toBe(true);
+  });
+
+  it("keeps sparse daily points without collapsing the tier and removes same-day duplicates", async () => {
+    const directory = tempDir();
+    const files = [
+      writeBackup(directory, "20260119-100000", "2026-01-19T10:00:00Z"),
+      writeBackup(directory, "20260119-090000", "2026-01-19T09:00:00Z"),
+      writeBackup(directory, "20260115-100000", "2026-01-15T10:00:00Z"),
+      writeBackup(directory, "20260110-100000", "2026-01-10T10:00:00Z"),
+      writeBackup(directory, "20260102-100000", "2026-01-02T10:00:00Z"),
+      writeBackup(directory, "20251220-100000", "2025-12-20T10:00:00Z"),
+      writeBackup(directory, "20251105-100000", "2025-11-05T10:00:00Z"),
+      writeBackup(directory, "20251001-100000", "2025-10-01T10:00:00Z"),
+      writeBackup(directory, "20250901-100000", "2025-09-01T10:00:00Z"),
+      writeBackup(directory, "20250801-100000", "2025-08-01T10:00:00Z"),
+    ];
+
+    const plan = await planDatabaseBackupPrune({
+      backupDir: directory,
+      retention: { dailyDays: 7, weeklyWeeks: 2, monthlyMonths: 1 },
+      hourlyRetentionHours: 24,
+      now: new Date("2026-01-20T12:00:00Z"),
+      dryRun: true,
+    });
+
+    expect(plan.pinnedLatestHealthy).toBe(files[0]!.name);
+    expect(plan.delete.map((entry) => entry.name)).toEqual([files[1]!.name]);
+    expect(plan.keep.map((entry) => entry.name)).toEqual(expect.arrayContaining([
+      files[0]!.name,
+      files[2]!.name,
+      files[3]!.name,
+      files[4]!.name,
+      files[5]!.name,
+      files[6]!.name,
+      files[7]!.name,
+      files[8]!.name,
+      files[9]!.name,
+    ]));
+    expect(plan.keep.filter((entry) => entry.tier === "weekly")).toHaveLength(2);
+  });
+
+  it("uses the configured time zone for calendar day boundaries", async () => {
+    const directory = tempDir();
+    writeBackup(directory, "20261224-221000", "2026-12-24T22:10:00Z");
+    writeBackup(directory, "20261223-220000", "2026-12-23T22:00:00Z");
+    const boundary = writeBackup(directory, "20261223-203000", "2026-12-23T20:30:00Z");
+    const options = {
+      backupDir: directory,
+      retention: { dailyDays: 3, weeklyWeeks: 1, monthlyMonths: 1 },
+      hourlyRetentionHours: 1,
+      now: new Date("2026-12-24T23:30:00Z"),
+      dryRun: true,
+    };
+
+    const utcPlan = await planDatabaseBackupPrune({ ...options, retentionTimeZone: "UTC" });
+    expect(utcPlan.delete.map((entry) => entry.name)).toEqual([boundary.name]);
+
+    const moscowPlan = await planDatabaseBackupPrune({
+      ...options,
+      retentionTimeZone: "Europe/Moscow",
+    });
+    expect(moscowPlan.deleteCount).toBe(0);
+    expect(moscowPlan.keepCount).toBe(3);
+    expect(moscowPlan.keep.filter((entry) => entry.tier === "daily")).toHaveLength(2);
+
+    await expect(planDatabaseBackupPrune({
+      ...options,
+      retentionTimeZone: "Not/A_Zone",
+    })).rejects.toThrow(/Invalid backup retention time zone/);
+  });
+
+  it("handles DST calendar boundaries in America/New_York", async () => {
+    const directory = tempDir();
+    writeBackup(directory, "20260309-103000", "2026-03-09T10:30:00Z");
+    writeBackup(directory, "20260308-053000", "2026-03-08T05:30:00Z");
+    const beforeMidnight = writeBackup(directory, "20260308-043000", "2026-03-08T04:30:00Z");
+    const options = {
+      backupDir: directory,
+      retention: { dailyDays: 3, weeklyWeeks: 1, monthlyMonths: 1 },
+      hourlyRetentionHours: 1,
+      now: new Date("2026-03-09T12:00:00Z"),
+      dryRun: true,
+    };
+
+    const utcPlan = await planDatabaseBackupPrune({ ...options, retentionTimeZone: "UTC" });
+    expect(utcPlan.delete.map((entry) => entry.name)).toEqual([beforeMidnight.name]);
+
+    const newYorkPlan = await planDatabaseBackupPrune({
+      ...options,
+      retentionTimeZone: "America/New_York",
+    });
+    expect(newYorkPlan.deleteCount).toBe(0);
+    expect(newYorkPlan.keepCount).toBe(3);
+  });
+
+  it("pins the newest healthy archive and pins explicit rollback copies", async () => {
+    const directory = tempDir();
+    const files = [
+      writeBackup(directory, "20260119-100000", "2026-01-19T10:00:00Z"),
+      writeBackup(directory, "20260119-090000", "2026-01-19T09:00:00Z"),
+      writeBackup(directory, "20260117-100000", "2026-01-17T10:00:00Z"),
+      writeBackup(directory, "20260115-100000", "2026-01-15T10:00:00Z"),
+    ];
+    const rollback = files[3]!;
+
+    const plan = await planDatabaseBackupPrune({
+      backupDir: directory,
+      retention: { dailyDays: 1, weeklyWeeks: 1, monthlyMonths: 1 },
+      hourlyRetentionHours: 24,
+      now: new Date("2026-01-20T12:00:00Z"),
+      pinnedBackupFiles: [rollback.name],
+      dryRun: true,
+    });
+
+    expect(plan.pinnedLatestHealthy).toBe(files[0]!.name);
+    const pinned = plan.keep.filter((entry) => entry.tier === "pinned");
+    expect(pinned.map((entry) => entry.name)).toEqual(expect.arrayContaining([
+      files[0]!.name,
+      rollback.name,
+    ]));
+    expect(plan.keep.find((entry) => entry.name === rollback.name)?.reason).toBe("pinned_rollback");
+    expect(fs.existsSync(rollback.path)).toBe(true);
+  });
+
+  it("blocks all deletions when a newer archive is corrupt and pins the latest healthy copy", async () => {
+    const directory = tempDir();
+    const healthy = writeBackup(directory, "20261223-100000", "2026-12-23T10:00:00Z");
+    const corrupt = path.join(directory, "paperclip-20261224-100000.sql.gz");
+    fs.writeFileSync(corrupt, "this is not a gzip archive");
+    const corruptTime = new Date("2026-12-24T10:00:00Z");
+    fs.utimesSync(corrupt, corruptTime, corruptTime);
+
+    await expect(verifyDatabaseBackupArchive(healthy.path)).resolves.toMatchObject({ sizeBytes: healthy.sizeBytes });
+    await expect(verifyDatabaseBackupArchive(corrupt)).rejects.toBeInstanceOf(BackupArchiveVerificationError);
+    await expect(verifyDatabaseBackupArchive(corrupt)).rejects.toThrow(/failed verification/);
+
+    const emptyArchive = path.join(directory, "paperclip-20261224-110000.sql.gz");
+    fs.writeFileSync(emptyArchive, gzipSync(""));
+    await expect(verifyDatabaseBackupArchive(emptyArchive)).rejects.toThrow(/contains no SQL/);
+
+    const result = await pruneDatabaseBackups({
+      backupDir: directory,
+      retention: compactGrid,
+      hourlyRetentionHours: 24,
+      now: new Date("2026-12-24T12:00:00Z"),
+    });
+
+    expect(result.plan.blockedReason).toBe("newest_backup_failed_verification");
+    expect(result.plan.pinnedLatestHealthy).toBe(healthy.name);
+    expect(result.plan.deleteCount).toBe(0);
+    expect(result.prunedCount).toBe(0);
+    expect(fs.existsSync(healthy.path)).toBe(true);
+    expect(fs.existsSync(corrupt)).toBe(true);
+  });
+
+  it("rejects a truncated gzip archive before it can be pinned", async () => {
+    const directory = tempDir();
+    const archive = gzipSync("SELECT 1;\n");
+    const truncated = path.join(directory, "paperclip-20261224-120000.sql.gz");
+    fs.writeFileSync(truncated, archive.subarray(0, archive.length - 4));
+
+    await expect(verifyDatabaseBackupArchive(truncated)).rejects.toBeInstanceOf(BackupArchiveVerificationError);
+    await expect(verifyDatabaseBackupArchive(truncated)).rejects.toThrow(/failed verification/);
+  });
+
+  it("keeps weekly and monthly points across ISO week-year and month boundaries", async () => {
+    const directory = tempDir();
+    const jan2 = writeBackup(directory, "20260102-100000", "2026-01-02T10:00:00Z");
+    const dec31 = writeBackup(directory, "20251231-100000", "2025-12-31T10:00:00Z");
+    const dec29 = writeBackup(directory, "20251229-100000", "2025-12-29T10:00:00Z");
+    const dec28 = writeBackup(directory, "20251228-100000", "2025-12-28T10:00:00Z");
+    const nov30 = writeBackup(directory, "20251130-100000", "2025-11-30T10:00:00Z");
+    const oct31 = writeBackup(directory, "20251031-100000", "2025-10-31T10:00:00Z");
+
+    const plan = await planDatabaseBackupPrune({
+      backupDir: directory,
+      retention: { dailyDays: 1, weeklyWeeks: 1, monthlyMonths: 1 },
+      hourlyRetentionHours: 24,
+      now: new Date("2026-01-10T12:00:00Z"),
+      dryRun: true,
+    });
+
+    expect(plan.blockedReason).toBeNull();
+    expect(plan.keep.find((entry) => entry.name === jan2.name)?.tier).toBe("pinned");
+    expect(plan.keep.find((entry) => entry.name === dec28.name)?.tier).toBe("weekly");
+    expect(plan.keep.find((entry) => entry.name === nov30.name)?.tier).toBe("monthly");
+    expect(plan.delete.map((entry) => entry.name).sort()).toEqual(
+      [dec31.name, dec29.name, oct31.name].sort(),
+    );
+  });
+
+  it("blocks deletions when an explicit rollback pin fails verification", async () => {
+    const directory = tempDir();
+    writeBackup(directory, "20260119-100000", "2026-01-19T10:00:00Z");
+    const duplicate = writeBackup(directory, "20260119-090000", "2026-01-19T09:00:00Z");
+    writeBackup(directory, "20260118-100000", "2026-01-18T10:00:00Z");
+    const pinned = path.join(directory, "paperclip-20260115-100000.sql.gz");
+    fs.writeFileSync(pinned, "broken rollback copy");
+    fs.utimesSync(pinned, new Date("2026-01-15T10:00:00Z"), new Date("2026-01-15T10:00:00Z"));
+
+    const plan = await planDatabaseBackupPrune({
+      backupDir: directory,
+      retention: { dailyDays: 1, weeklyWeeks: 1, monthlyMonths: 1 },
+      hourlyRetentionHours: 24,
+      now: new Date("2026-01-20T12:00:00Z"),
+      pinnedBackupFiles: [path.basename(pinned)],
+      dryRun: true,
+    });
+
+    expect(plan.blockedReason).toBe("pinned_backup_failed_verification");
+    expect(plan.deleteCount).toBe(0);
+    expect(plan.warnings.some((warning) => warning.startsWith("pinned_archive_invalid:"))).toBe(true);
+    expect(fs.existsSync(duplicate.path)).toBe(true);
+    expect(fs.existsSync(pinned)).toBe(true);
+  });
+
+  it("warns when an explicit rollback pin is missing", async () => {
+    const directory = tempDir();
+    writeBackup(directory, "20260119-100000", "2026-01-19T10:00:00Z");
+
+    const plan = await planDatabaseBackupPrune({
+      backupDir: directory,
+      retention: compactGrid,
+      hourlyRetentionHours: 24,
+      now: new Date("2026-01-20T12:00:00Z"),
+      pinnedBackupFiles: ["paperclip-20260101-000000.sql.gz"],
+      dryRun: true,
+    });
+
+    expect(plan.blockedReason).toBeNull();
+    expect(plan.warnings).toContain("pinned_backup_not_found:paperclip-20260101-000000.sql.gz");
+  });
+});
+
+describe("database backup prune apply, lock and dry-run", () => {
+  it("dry-run reports the exact list and bytes without taking the lock or deleting files", async () => {
+    const directory = tempDir();
+    const files: Array<{ name: string; sizeBytes: number }> = [];
+    for (let day = 1; day <= 19; day += 1) {
+      const iso = `2026-01-${String(day).padStart(2, "0")}T10:00:00Z`;
+      files.push(writeBackup(directory, `202601${String(day).padStart(2, "0")}-100000`, iso, `SELECT ${day};\n`));
+    }
+    const options = {
+      backupDir: directory,
+      retention: { dailyDays: 2, weeklyWeeks: 1, monthlyMonths: 1 },
+      hourlyRetentionHours: 24,
+      now: new Date("2026-01-20T12:00:00Z"),
+    };
+
+    const dry = await pruneDatabaseBackups({ ...options, dryRun: true });
+    expect(dry.plan.dryRun).toBe(true);
+    expect(dry.prunedCount).toBe(0);
+    expect(dry.plan.deleteCount).toBe(16);
+    expect(dry.plan.deleteBytes).toBe(
+      dry.plan.delete.reduce((sum, entry) => sum + entry.sizeBytes, 0),
+    );
+    expect(fs.existsSync(path.join(directory, ".paperclip-backup.lock"))).toBe(false);
+    for (const file of files) {
+      expect(fs.existsSync(path.join(directory, file.name))).toBe(true);
+    }
+
+    const lock = await acquireDatabaseBackupLock(directory);
+    await expect(pruneDatabaseBackups(options)).rejects.toBeInstanceOf(DatabaseBackupLockError);
+    await lock.release();
+    expect(fs.existsSync(path.join(directory, ".paperclip-backup.lock"))).toBe(false);
+
+    const applied = await pruneDatabaseBackups(options);
+    expect(applied.prunedCount).toBe(16);
+    expect(applied.prunedBytes).toBe(dry.plan.deleteBytes);
+    for (const entry of dry.plan.delete) {
+      expect(fs.existsSync(entry.path)).toBe(false);
+    }
+    for (const entry of dry.plan.keep) {
+      expect(fs.existsSync(entry.path)).toBe(true);
+    }
+    expect(fs.existsSync(path.join(directory, ".paperclip-backup.lock"))).toBe(false);
+    expect(fs.readdirSync(directory).some((name) => name.startsWith(".paperclip-backup-tmp-"))).toBe(false);
+  });
+
+  it("replaces a stale lock from a dead process on the same host", async () => {
+    const directory = tempDir();
+    const lockPath = path.join(directory, ".paperclip-backup.lock");
+    fs.writeFileSync(lockPath, JSON.stringify({
+      version: 1,
+      pid: 2147483647,
+      hostname: os.hostname(),
+      token: "stale-token",
+      startedAt: "2026-12-24T00:00:00.000Z",
+    }), { mode: 0o600 });
+
+    const lock = await acquireDatabaseBackupLock(directory);
+    await lock.release();
+    expect(fs.existsSync(lockPath)).toBe(false);
+  });
+});

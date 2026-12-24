@@ -137,37 +137,44 @@ describeEmbeddedPostgres("runDatabaseBackup", () => {
   }, 30_000);
 
   it(
-    "keeps the newest backup for each retained calendar month",
+    "applies multi-tier retention during a backup without deleting pinned or newer points",
     async () => {
       const sourceConnectionString = await createTempDatabase();
       const backupDir = createTempDir("paperclip-db-backup-retention-");
       const realDateNow = Date.now;
       Date.now = () => Date.UTC(2026, 2, 31, 12, 0, 0);
 
-      const janNewest = path.join(backupDir, "paperclip-test-2026-01-28T12-00-00.sql.gz");
-      const janOlder = path.join(backupDir, "paperclip-test-2026-01-10T12-00-00.sql.gz");
-      const decOld = path.join(backupDir, "paperclip-test-2025-12-15T12-00-00.sql.gz");
+      const dailyNewest = path.join(backupDir, "paperclip-test-2026-03-30T11-00-00.sql.gz");
+      const dailyOlder = path.join(backupDir, "paperclip-test-2026-03-29T11-00-00.sql.gz");
+      const weeklyOld = path.join(backupDir, "paperclip-test-2026-03-22T12-00-00.sql.gz");
+      const staleDuplicate = path.join(backupDir, "paperclip-test-2026-03-22T11-00-00.sql.gz");
 
       try {
-        fs.writeFileSync(janNewest, "jan-newest");
-        fs.writeFileSync(janOlder, "jan-older");
-        fs.writeFileSync(decOld, "dec-old");
+        fs.writeFileSync(dailyNewest, gzipSync("SELECT 'daily-newest';"));
+        fs.writeFileSync(dailyOlder, gzipSync("SELECT 'daily-older';"));
+        fs.writeFileSync(weeklyOld, gzipSync("SELECT 'weekly-old';"));
+        fs.writeFileSync(staleDuplicate, gzipSync("SELECT 'stale-duplicate';"));
 
-        fs.utimesSync(janNewest, new Date("2026-01-28T12:00:00Z"), new Date("2026-01-28T12:00:00Z"));
-        fs.utimesSync(janOlder, new Date("2026-01-10T12:00:00Z"), new Date("2026-01-10T12:00:00Z"));
-        fs.utimesSync(decOld, new Date("2025-12-15T12:00:00Z"), new Date("2025-12-15T12:00:00Z"));
+        fs.utimesSync(dailyNewest, new Date("2026-03-30T11:00:00Z"), new Date("2026-03-30T11:00:00Z"));
+        fs.utimesSync(dailyOlder, new Date("2026-03-29T11:00:00Z"), new Date("2026-03-29T11:00:00Z"));
+        fs.utimesSync(weeklyOld, new Date("2026-03-22T12:00:00Z"), new Date("2026-03-22T12:00:00Z"));
+        fs.utimesSync(staleDuplicate, new Date("2026-03-22T11:00:00Z"), new Date("2026-03-22T11:00:00Z"));
 
         const result = await runDatabaseBackup({
           connectionString: sourceConnectionString,
           backupDir,
-          retention: { dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 2 },
+          retention: { dailyDays: 2, weeklyWeeks: 1, monthlyMonths: 1 },
           filenamePrefix: "paperclip-test",
         });
 
-        expect(result.prunedCount).toBe(2);
-        expect(fs.existsSync(janNewest)).toBe(true);
-        expect(fs.existsSync(janOlder)).toBe(false);
-        expect(fs.existsSync(decOld)).toBe(false);
+        expect(result.prunedCount).toBe(1);
+        expect(result.prunePlan?.pinnedLatestHealthy).toBe(path.basename(result.backupFile));
+        expect(result.prunePlan?.delete.map((entry) => entry.path)).toEqual([staleDuplicate]);
+        expect(fs.existsSync(result.backupFile)).toBe(true);
+        expect(fs.existsSync(dailyNewest)).toBe(true);
+        expect(fs.existsSync(dailyOlder)).toBe(true);
+        expect(fs.existsSync(weeklyOld)).toBe(true);
+        expect(fs.existsSync(staleDuplicate)).toBe(false);
       } finally {
         Date.now = realDateNow;
       }
