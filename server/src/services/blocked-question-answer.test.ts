@@ -143,13 +143,14 @@ describe.skipIf(!postgres.supported)("agent blocking question state database bou
   async function insertPendingQuestion(f: { companyId: string; issueId: string; agentId: string; runId: string }, input: {
     runId?: string;
     id?: string;
+    createdAt?: Date;
   } = {}) {
     const id = input.id ?? randomUUID();
     await db.insert(issueThreadInteractions).values({
       id, companyId: f.companyId, issueId: f.issueId, kind: "ask_user_questions", status: "pending",
       continuationPolicy: "wake_assignee", createdByAgentId: f.agentId, sourceRunId: input.runId ?? f.runId,
       title: "Pending question", payload: { version: 1, questions: [] },
-      createdAt: new Date("2026-12-24T09:00:00.000Z"),
+      createdAt: input.createdAt ?? new Date("2026-12-24T09:00:00.000Z"),
     });
     return id;
   }
@@ -273,7 +274,7 @@ describe.skipIf(!postgres.supported)("agent blocking question state database bou
     })).resolves.toBeNull();
   }, 120_000);
 
-  it("binds at most one pending question from the blocker run and ignores unrelated older-run questions", async () => {
+  it("requires the native blocker to explicitly name a sole pending question from its own run", async () => {
     const f = await fixture({ mode: "structured" });
     const current = await insertPendingQuestion(f);
     const otherRunId = randomUUID();
@@ -282,10 +283,50 @@ describe.skipIf(!postgres.supported)("agent blocking question state database bou
       contextSnapshot: { issueId: f.issueId },
     });
     const olderRunQuestion = await insertPendingQuestion(f, { runId: otherRunId });
-    await expect(helperCall(f)).resolves.toEqual([current]);
-    await insertPendingQuestion(f);
     await expect(helperCall(f)).resolves.toEqual([]);
-    await expect(helperCall(f, { runId: otherRunId })).resolves.toEqual([olderRunQuestion]);
+    await expect(helperCall(f, { awaitingInteractionIds: [current] })).resolves.toEqual([current]);
+    await expect(helperCall(f, { awaitingInteractionIds: [olderRunQuestion] })).resolves.toEqual([]);
+    await expect(helperCall(f, { runId: otherRunId, awaitingInteractionIds: [olderRunQuestion] })).resolves.toEqual([olderRunQuestion]);
+    await insertPendingQuestion(f);
+    await expect(helperCall(f, { awaitingInteractionIds: [current] })).resolves.toEqual([]);
+  });
+
+  it("does not infer an unrelated pending question as the blocker or let replying to it check out", async () => {
+    const blockerDescriptor = { owner: "board", action: "Wait for the external dependency decision." };
+    const f = await fixture({
+      mode: "structured",
+      descriptor: blockerDescriptor,
+      decisionJson: {
+        statusAction: "blocked",
+        priorStatusVersion: 9,
+        projectedStatusVersion: 10,
+        unblockDescriptor: blockerDescriptor,
+      },
+    });
+    // Sole same-run pending question Q at block time; the persistent decision
+    // went to blocker B without naming Q.
+    const pendingQuestionId = await insertPendingQuestion(f, {
+      createdAt: new Date(CREATED_AT.getTime() + 1_000),
+    });
+    await expect(helperCall(f)).resolves.toEqual([]);
+    await db.update(issueThreadInteractions).set({
+      status: "answered",
+      resolvedByUserId: "board-user",
+      resolvedAt: new Date(BLOCKED_AT.getTime() + 60_000),
+    }).where(eq(issueThreadInteractions.id, pendingQuestionId));
+    const replyContext = {
+      issueId: f.issueId,
+      mutation: "interaction",
+      interactionId: pendingQuestionId,
+      interactionStatus: "answered",
+    };
+    await expect(agentBlockingQuestionState(db, {
+      companyId: f.companyId, issueId: f.issueId, agentId: f.agentId, context: replyContext,
+    })).resolves.toBeNull();
+    const { issueService } = await import("./issues.js");
+    await expect(issueService(db).checkout(
+      f.issueId, f.agentId, ["todo", "in_progress", "in_review"], randomUUID(),
+    )).rejects.toThrow(/Issue checkout conflict/);
   });
 
   it("rejects a stale status version even when the descriptor and interaction still match", async () => {

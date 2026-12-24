@@ -5,7 +5,7 @@ export const PRP_BLOCK_TOOL_NAME = "paperclip_block" as const;
 export const PRP_COMPLETION_TOOL_DESCRIPTION =
   "Report completed work (done), work requiring review (needs_review), or an explicit wait (yielded with response_wake for a response, monitor after set_task_monitor confirms a schedule on this task, or omit continuation to use this run's authorized published-review wait or saved repository-preparation continuation). Use the current completion contract and supporting evidence. If rejected, correct the report and retry. After acceptance, read the returned outcome; do not claim completion while gated. Explain any required approval with its supplied link and action, then write the final response and end the turn without further tool calls.";
 export const PRP_BLOCK_TOOL_DESCRIPTION =
-  "Report work that cannot continue because of a concrete blocker. Routine repository preparation is not a blocker: use paperclip_finish with yielded and omit continuation to resume through the saved workspace continuation. Identify the blocker, its owner, and the action needed to unblock it; use the current completion contract and supporting evidence. If rejected, correct the report and retry. After acceptance, read the returned outcome, explain the blocker and any required action in the final response, and end the turn without further tool calls.";
+  "Report work that cannot continue because of a concrete blocker. Routine repository preparation is not a blocker: use paperclip_finish with yielded and omit continuation to resume through the saved workspace continuation. Identify the blocker, its owner, and the action needed to unblock it; use the current completion contract and supporting evidence. If this blocker is waiting on a pending question you asked in this run, include that interaction's exact UUID in blocker.awaitingInteractionIds; omit it for unrelated blockers. If rejected, correct the report and retry. After acceptance, read the returned outcome, explain the blocker and any required action in the final response, and end the turn without further tool calls.";
 const PRP_STOP_REPORTING_INSTRUCTION =
   "a turn's first accepted report is final, so this report was not recorded. Do not call paperclip_finish or paperclip_block again in this turn. ";
 export const PRP_RESULT_ALREADY_ACCEPTED_MESSAGE =
@@ -295,6 +295,14 @@ export const PRP_BLOCK_RESULT_OUTPUT_SCHEMA = {
         },
         unblockAction: { type: "string", minLength: 1 },
         scope: { enum: ["current_track", "task_wide"] },
+        awaitingInteractionIds: {
+          type: "array",
+          description: "Only when this blocker is waiting on a pending ordinary question created by this run, include that exact ask_user_questions interaction UUID. Omit for unrelated blockers or dependencies; never infer from other pending questions.",
+          items: { type: "string", pattern: "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$" },
+          minItems: 1,
+          maxItems: 1,
+          uniqueItems: true,
+        },
       },
     },
   },

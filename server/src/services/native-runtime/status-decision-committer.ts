@@ -2280,6 +2280,7 @@ export async function commitNativeStatusDecision(input: {
       companyId: input.companyId, issueId: input.issueId, agentId: originRun?.agentId, runId: input.runId,
       reasonCode, toStatus: input.decision.toStatus, unblockOwner: input.decision.unblockDescriptor?.owner,
       blockerOwnerKind: input.decision.blockerOwnerKind,
+      awaitingInteractionIds: input.decision.awaitingInteractionIds,
     });
     const decisionJson = {
       statusAction: input.decision.statusAction,

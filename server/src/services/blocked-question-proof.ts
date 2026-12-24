@@ -2,11 +2,14 @@
  * Pure proof for "this blocked task is waiting on the agent's own question,
  * and the current applied blocked status decision still owns that wait".
  *
- * Native decisions persist the exact pending interaction ids in
- * `awaitingInteractionIds` with the `agent_pending_question` provenance and a
- * snapshot of the bound `unblockDescriptor`. The descriptor must still match
- * that snapshot: a later descriptor mutation without a new status decision is
- * not a continuation authority.
+ * Native decisions persist the exact pending interaction id explicitly named
+ * by the native blocker result in `awaitingInteractionIds`, with the
+ * `agent_pending_question` provenance and a snapshot of the bound
+ * `unblockDescriptor`. The interaction must be the sole pending ordinary
+ * question created by that run; unrelated pending questions are never inferred
+ * to be the blocker. The descriptor must still match that snapshot: a later
+ * descriptor mutation without a new status decision is not continuation
+ * authority.
  *
  * Comment-driven legacy blocks can carry an agent-owned `unblockDescriptor`
  * when the latest applied decision preserved the prior blocked status

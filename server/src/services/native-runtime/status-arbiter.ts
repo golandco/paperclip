@@ -106,12 +106,20 @@ export interface NativeStatusDecision {
   } | null;
   effects: NativeStatusEffect[];
   blockerOwnerKind?: string;
+  /** Explicit question binding carried from the native blocker result, if any. */
+  awaitingInteractionIds?: string[];
   /** Hand the task to this agent when a blocked report names another agent owner. */
   handoffAgentId?: string;
 }
 
 function humanBlockerOwner(blocker: NativeEvidenceAssessment["blocker"]): IssueUnblockDescriptor["owner"] {
   return blocker?.ownerUserId ? { userId: blocker.ownerUserId } : "board";
+}
+
+function blockerAwaitingInteractionIds(blocker: NativeEvidenceAssessment["blocker"]) {
+  return blocker?.awaitingInteractionIds?.length
+    ? { awaitingInteractionIds: blocker.awaitingInteractionIds }
+    : {};
 }
 
 /** Resolve the saved unblock owner and optional handoff target for a blocker. */
@@ -554,6 +562,7 @@ export function arbitrateNativeStatus(input: {
       statusAction: "blocked",
       toStatus: "blocked",
       reasonCode: "durable_dependency_blocker_bound",
+      ...blockerAwaitingInteractionIds(input.assessment.blocker),
       ...(handoffAgentId ? { handoffAgentId } : {}),
       unblockDescriptor: {
         owner,
@@ -706,6 +715,7 @@ export function arbitrateNativeStatus(input: {
       statusAction: "blocked", toStatus: "blocked",
       reasonCode: NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_CODE,
       blockerOwnerKind: input.assessment.blocker.ownerKind,
+      ...blockerAwaitingInteractionIds(input.assessment.blocker),
       unblockDescriptor: { owner: "board", action: NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_ACTION },
       effects: [{ kind: "bind_blocker", owner: "board", action: NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_ACTION }],
     };
@@ -734,6 +744,7 @@ export function arbitrateNativeStatus(input: {
       statusAction: "blocked", toStatus: "blocked",
       reasonCode: NATIVE_AGENT_BLOCKER_HANDOFF_CODE,
       blockerOwnerKind: input.assessment.blocker.ownerKind,
+      ...blockerAwaitingInteractionIds(input.assessment.blocker),
       unblockDescriptor: { owner: "board", action },
       effects: [{ kind: "bind_blocker", owner: "board", action }],
     };
@@ -753,6 +764,7 @@ export function arbitrateNativeStatus(input: {
         toStatus: "blocked",
         reasonCode: "task_wide_blocker_bound",
         blockerOwnerKind: input.assessment.blocker.ownerKind,
+        ...blockerAwaitingInteractionIds(input.assessment.blocker),
         ...(handoffAgentId ? { handoffAgentId } : {}),
         unblockDescriptor: { owner, action },
         effects: [
@@ -772,6 +784,7 @@ export function arbitrateNativeStatus(input: {
       toStatus: "blocked",
       reasonCode: "current_track_blocker_waiting",
       blockerOwnerKind: input.assessment.blocker.ownerKind,
+      ...blockerAwaitingInteractionIds(input.assessment.blocker),
       ...(handoffAgentId ? { handoffAgentId } : {}),
       // A provider's current_track label is not evidence that another
       // authorized, productive track exists. Bind the actual unblock request
