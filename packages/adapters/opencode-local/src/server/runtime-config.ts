@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { asBoolean } from "@paperclipai/adapter-utils/server-utils";
 import { installSandboxToolMemoryPreference } from "./sandbox-tool-memory.js";
+import { prepareOpenCodeShellGuard } from "./shell-guard.js";
 
 type PreparedOpenCodeRuntimeConfig = {
   env: Record<string, string>;
@@ -108,6 +109,10 @@ export async function prepareOpenCodeRuntimeConfig(input: {
   env: Record<string, string>;
   config: Record<string, unknown>;
   sandboxToolOomPreference?: boolean;
+  /** Remote runs upload this runtime config; a local absolute shell path would not exist there. */
+  targetIsRemote?: boolean;
+  /** Test seam; production uses the bounded default. */
+  shellTimeoutSec?: number;
 }): Promise<PreparedOpenCodeRuntimeConfig> {
   const skipPermissions = asBoolean(input.config.dangerouslySkipPermissions, true);
 
@@ -214,6 +219,28 @@ export async function prepareOpenCodeRuntimeConfig(input: {
   if (smallModel) {
     nextConfig.small_model = smallModel;
     notes.push(`Pinned OpenCode small_model to ${smallModel}.`);
+  }
+  if (!input.targetIsRemote) {
+    try {
+      const shellGuard = await prepareOpenCodeShellGuard({
+        directory: path.join(runtimeConfigDir, "paperclip-shell-guard"),
+        environment: input.env,
+        configuredShell: typeof existingConfig.shell === "string" ? existingConfig.shell : null,
+        timeoutSec: input.shellTimeoutSec,
+      });
+      nextConfig.shell = shellGuard.shell;
+      notes.push(
+        `Prepared bounded OpenCode shell: ${shellGuard.timeoutSec}s command timeout` +
+          `${shellGuard.timeoutEnforced ? "" : " (timeout binary unavailable)"}, ` +
+          `grep special-file skip ${shellGuard.grepSkipDevices ? "enabled" : "unavailable"}.`,
+      );
+    } catch (error) {
+      notes.push(
+        `Could not prepare bounded OpenCode shell; continuing with the configured shell: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
   }
   await fs.writeFile(runtimeConfigPath, `${JSON.stringify(nextConfig, null, 2)}\n`, "utf8");
   if (input.sandboxToolOomPreference) {

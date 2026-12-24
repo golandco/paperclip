@@ -57,6 +57,40 @@ describe("prepareOpenCodeRuntimeConfig", () => {
       .toEqual({ theme: "system" });
   });
 
+  it("routes local OpenCode shell commands through a bounded guard and keeps remote config paths portable", async () => {
+    const configHome = await makeConfigHome({ shell: "/bin/bash", theme: "system" });
+    const local = await prepareOpenCodeRuntimeConfig({
+      env: { XDG_CONFIG_HOME: configHome },
+      config: {},
+      shellTimeoutSec: 1,
+    });
+    cleanupPaths.add(local.env.XDG_CONFIG_HOME);
+    const localConfig = JSON.parse(await fs.readFile(
+      path.join(local.env.XDG_CONFIG_HOME, "opencode", "opencode.json"), "utf8",
+    )) as Record<string, unknown>;
+    expect(localConfig.shell).toContain("paperclip-shell-guard");
+    expect(local.notes.some((note) => note.includes("Prepared bounded OpenCode shell"))).toBe(true);
+    const run = spawnSync(String(localConfig.shell), ["-c", "printf local-ok"], {
+      encoding: "utf8", timeout: 5_000, env: process.env,
+    });
+    expect(run.status).toBe(0);
+    expect(run.stdout).toBe("local-ok");
+    await local.cleanup();
+
+    const remote = await prepareOpenCodeRuntimeConfig({
+      env: { XDG_CONFIG_HOME: configHome },
+      config: {},
+      targetIsRemote: true,
+      shellTimeoutSec: 1,
+    });
+    cleanupPaths.add(remote.env.XDG_CONFIG_HOME);
+    const remoteConfig = JSON.parse(await fs.readFile(
+      path.join(remote.env.XDG_CONFIG_HOME, "opencode", "opencode.json"), "utf8",
+    )) as Record<string, unknown>;
+    expect(remoteConfig.shell).toBe("/bin/bash");
+    await remote.cleanup();
+  });
+
   it("stages a relocatable sandbox shell hook without changing the parent environment", async () => {
     const configHome = await makeConfigHome({ plugin: ["operator-plugin"], permission: { bash: "ask" } });
     const input = { env: { XDG_CONFIG_HOME: configHome }, config: { dangerouslySkipPermissions: false }, sandboxToolOomPreference: true };
@@ -127,7 +161,7 @@ describe("prepareOpenCodeRuntimeConfig", () => {
     }
     const local = await prepareOpenCodeRuntimeConfig({ env: { XDG_CONFIG_HOME: configHome }, config: {} });
     cleanupPaths.add(local.env.XDG_CONFIG_HOME);
-    expect(await fs.readdir(path.join(local.env.XDG_CONFIG_HOME, "opencode"))).toEqual(["opencode.json"]);
+    expect(await fs.readdir(path.join(local.env.XDG_CONFIG_HOME, "opencode"))).toEqual(["opencode.json", "paperclip-shell-guard"]);
   });
 
   it("keeps the existing runtime usable when the optional plugin cannot be installed", async () => {
@@ -139,7 +173,7 @@ describe("prepareOpenCodeRuntimeConfig", () => {
       cleanupPaths.add(prepared.env.XDG_CONFIG_HOME);
       const dir = path.join(prepared.env.XDG_CONFIG_HOME, "opencode");
       expect(await fs.readdir(path.join(dir, "plugins"))).toEqual([]);
-      expect(await fs.readdir(dir)).toEqual(["opencode.json", "plugins"]);
+      expect(await fs.readdir(dir)).toEqual(["opencode.json", "paperclip-shell-guard", "plugins"]);
       expect(prepared.notes.some(note => note.startsWith("Could not prepare"))).toBe(true);
       expect(JSON.parse(await fs.readFile(path.join(dir, "opencode.json"), "utf8"))).toMatchObject({ theme: "system" });
     } finally {
