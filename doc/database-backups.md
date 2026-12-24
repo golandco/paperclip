@@ -39,14 +39,19 @@ ignored.
 
 Each backup is written to a hidden temporary file, fsynced, gzip-verified, and
 atomically renamed to its final `.sql.gz` name. A cross-process OS advisory
-lock (Linux `flock` held by a helper child; fail-closed `O_EXCL` fallback on
-platforms without `flock`) serializes backup and prune runs and is released
-automatically if the owner crashes; no stale pathname is unlinked blindly.
-Orphaned hidden temp files are removed under the lock after 24 hours, and the
-health check ignores hidden files. Deletion candidates are recomputed and
-revalidated before any file is unlinked; the exact plan (names, bytes, and
-reasons) is logged before deletion. Gzip/trailer and non-empty SQL checks are
-integrity checks, not a substitute for a real isolated restore verification.
+lock on a stable `.paperclip-backup.lock` inode (Linux `flock` inherited by the
+lock handle) serializes backup and prune runs. The lock inode is never unlinked
+or renamed; the kernel releases the lock automatically if the owner exits or
+crashes, and the diagnostic owner record is overwritten or cleared only while
+the exclusive lock is held. Platforms without the `flock` helper fail closed.
+During rollout from the previous unlink-on-release lock, all old backup/prune
+writers must be stopped before enabling this version; a live legacy lock record
+also fails closed instead of mixing lock modes. Orphaned hidden temp files are
+removed under the lock after 24 hours, and the health check ignores hidden
+files. Deletion candidates are recomputed and revalidated before any file is
+unlinked; the exact plan (names, bytes, and reasons) is logged before deletion.
+Gzip/trailer and non-empty SQL checks are integrity checks, not a substitute for
+a real isolated restore verification.
 
 Inspect the exact plan without changing files:
 

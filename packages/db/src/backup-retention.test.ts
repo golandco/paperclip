@@ -20,6 +20,14 @@ function tempDir(): string {
   return directory;
 }
 
+function deferred(): { promise: Promise<void>; resolve: () => void } {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
 afterEach(() => {
   while (directories.length > 0) {
     fs.rmSync(directories.pop()!, { recursive: true, force: true });
@@ -361,9 +369,13 @@ describe("database backup prune apply, lock and dry-run", () => {
     }
 
     const lock = await acquireDatabaseBackupLock(directory);
+    const lockPath = path.join(directory, ".paperclip-backup.lock");
+    const lockStatBefore = fs.statSync(lockPath);
     await expect(pruneDatabaseBackups(options)).rejects.toBeInstanceOf(DatabaseBackupLockError);
     await lock.release();
-    expect(fs.existsSync(path.join(directory, ".paperclip-backup.lock"))).toBe(false);
+    expect(fs.existsSync(lockPath)).toBe(true);
+    expect(fs.statSync(lockPath).ino).toBe(lockStatBefore.ino);
+    expect(fs.readFileSync(lockPath, "utf8")).toBe("");
 
     const applied = await pruneDatabaseBackups(options);
     expect(applied.prunedCount).toBe(16);
@@ -374,11 +386,13 @@ describe("database backup prune apply, lock and dry-run", () => {
     for (const entry of dry.plan.keep) {
       expect(fs.existsSync(entry.path)).toBe(true);
     }
-    expect(fs.existsSync(path.join(directory, ".paperclip-backup.lock"))).toBe(false);
+    expect(fs.existsSync(lockPath)).toBe(true);
+    expect(fs.statSync(lockPath).ino).toBe(lockStatBefore.ino);
+    expect(fs.readFileSync(lockPath, "utf8")).toBe("");
     expect(fs.readdirSync(directory).some((name) => name.startsWith(".paperclip-backup-tmp-"))).toBe(false);
   });
 
-  it("replaces a stale lock from a dead process on the same host", async () => {
+  it("overwrites a stale diagnostic record while preserving the stable lock inode", async () => {
     const directory = tempDir();
     const lockPath = path.join(directory, ".paperclip-backup.lock");
     fs.writeFileSync(lockPath, JSON.stringify({
@@ -388,55 +402,67 @@ describe("database backup prune apply, lock and dry-run", () => {
       token: "stale-token",
       startedAt: "2026-12-24T00:00:00.000Z",
     }), { mode: 0o600 });
+    const originalInode = fs.statSync(lockPath).ino;
 
     const lock = await acquireDatabaseBackupLock(directory);
+    expect(fs.statSync(lockPath).ino).toBe(originalInode);
+    expect(fs.readFileSync(lockPath, "utf8")).not.toContain("stale-token");
     await lock.release();
-    expect(fs.existsSync(lockPath)).toBe(false);
+    expect(fs.existsSync(lockPath)).toBe(true);
+    expect(fs.statSync(lockPath).ino).toBe(originalInode);
+    expect(fs.readFileSync(lockPath, "utf8")).toBe("");
   });
 
-  it("reclaims a stale lock whose recycled PID is alive but older than staleMs", async () => {
+  it("fails closed when a live legacy O_EXCL owner record is present", async () => {
     const directory = tempDir();
     const lockPath = path.join(directory, ".paperclip-backup.lock");
-    const old = new Date("2026-12-22T00:00:00.000Z");
-    fs.writeFileSync(lockPath, JSON.stringify({
+    const legacyRecord = JSON.stringify({
       version: 1,
       pid: process.pid,
       hostname: os.hostname(),
-      token: "legacy-recycled-pid",
-      startedAt: old.toISOString(),
-    }), { mode: 0o600 });
-    fs.utimesSync(lockPath, old, old);
-
-    const lock = await acquireDatabaseBackupLock(directory, {
-      now: new Date("2026-12-24T12:00:00.000Z"),
+      token: "legacy-live-owner",
+      startedAt: "2026-12-24T00:00:00.000Z",
     });
+    fs.writeFileSync(lockPath, legacyRecord, { mode: 0o600 });
+    const originalInode = fs.statSync(lockPath).ino;
+
+    await expect(acquireDatabaseBackupLock(directory)).rejects.toMatchObject({
+      name: "DatabaseBackupLockError",
+      message: expect.stringContaining("live legacy owner"),
+    });
+    expect(fs.statSync(lockPath).ino).toBe(originalInode);
+    expect(fs.readFileSync(lockPath, "utf8")).toBe(legacyRecord);
+    // The failed acquisition must also have released its kernel flock.
+    fs.unlinkSync(lockPath);
+    const lock = await acquireDatabaseBackupLock(directory);
     await lock.release();
-    expect(fs.existsSync(lockPath)).toBe(false);
   });
 
   it("rejects a second contender while a live OS lock is held", async () => {
     const directory = tempDir();
     const lock = await acquireDatabaseBackupLock(directory);
+    const inode = fs.statSync(lock.lockPath).ino;
 
     await expect(acquireDatabaseBackupLock(directory)).rejects.toBeInstanceOf(DatabaseBackupLockError);
     expect(fs.existsSync(lock.lockPath)).toBe(true);
 
     await lock.release();
-    expect(fs.existsSync(lock.lockPath)).toBe(false);
+    expect(fs.existsSync(lock.lockPath)).toBe(true);
+    expect(fs.statSync(lock.lockPath).ino).toBe(inode);
+    expect(fs.readFileSync(lock.lockPath, "utf8")).toBe("");
   });
 
-  it("elects exactly one winner when two contenders reclaim one stale lock", async () => {
+  it("elects exactly one winner when two contenders reclaim one stale record", async () => {
     const directory = tempDir();
     const lockPath = path.join(directory, ".paperclip-backup.lock");
-    const old = new Date("2026-12-22T00:00:00.000Z");
     fs.writeFileSync(lockPath, JSON.stringify({
       version: 1,
       pid: 2147483647,
       hostname: os.hostname(),
       token: "shared-stale",
-      startedAt: old.toISOString(),
+      startedAt: "2026-12-22T00:00:00.000Z",
     }), { mode: 0o600 });
-    fs.utimesSync(lockPath, old, old);
+    const originalInode = fs.statSync(lockPath).ino;
 
     const results = await Promise.allSettled([
       acquireDatabaseBackupLock(directory, { now: new Date("2026-12-24T12:00:00.000Z") }),
@@ -448,24 +474,109 @@ describe("database backup prune apply, lock and dry-run", () => {
     expect(losers).toHaveLength(1);
     expect(losers[0]!.reason).toBeInstanceOf(DatabaseBackupLockError);
     const winner = (winners[0] as PromiseFulfilledResult<Awaited<ReturnType<typeof acquireDatabaseBackupLock>>>).value;
-    // The loser must not have removed or replaced the winner's lock.
-    expect(fs.existsSync(lockPath)).toBe(true);
+    // The loser must not have removed or replaced the winner's stable inode.
+    expect(fs.statSync(lockPath).ino).toBe(originalInode);
     await expect(acquireDatabaseBackupLock(directory)).rejects.toBeInstanceOf(DatabaseBackupLockError);
     await winner.release();
-    expect(fs.existsSync(lockPath)).toBe(false);
-    expect(fs.readdirSync(directory)).toEqual([]);
+    expect(fs.statSync(lockPath).ino).toBe(originalInode);
+    expect(fs.readFileSync(lockPath, "utf8")).toBe("");
+    expect(fs.readdirSync(directory)).toEqual([".paperclip-backup.lock"]);
   });
 
-  it("allows a new acquisition after release and leaves no lock file", async () => {
+  it("allows a new acquisition after release and preserves the same lock inode", async () => {
     const directory = tempDir();
     const lockPath = path.join(directory, ".paperclip-backup.lock");
     const first = await acquireDatabaseBackupLock(directory);
+    const inode = fs.statSync(lockPath).ino;
     await first.release();
-    expect(fs.existsSync(lockPath)).toBe(false);
+    expect(fs.existsSync(lockPath)).toBe(true);
+    expect(fs.statSync(lockPath).ino).toBe(inode);
 
     const second = await acquireDatabaseBackupLock(directory);
+    expect(fs.statSync(lockPath).ino).toBe(inode);
     await second.release();
-    expect(fs.existsSync(lockPath)).toBe(false);
+    expect(fs.statSync(lockPath).ino).toBe(inode);
+    expect(fs.readFileSync(lockPath, "utf8")).toBe("");
+  });
+
+  it("delayed-open split-brain regression: a contender waiting on the old inode cannot join a new winner", async () => {
+    const directory = tempDir();
+    const lockPath = path.join(directory, ".paperclip-backup.lock");
+    const ownerA = await acquireDatabaseBackupLock(directory);
+    const originalInode = fs.statSync(lockPath).ino;
+    const openedB = deferred();
+    const gateB = deferred();
+    const contenderB = acquireDatabaseBackupLock(directory, {
+      onLockFileOpened: async () => {
+        openedB.resolve();
+        await gateB.promise;
+      },
+    });
+    await openedB.promise;
+
+    // A releases while B already has the old inode open but has not flocked it.
+    await ownerA.release();
+    expect(fs.statSync(lockPath).ino).toBe(originalInode);
+    const winnerC = await acquireDatabaseBackupLock(directory);
+    expect(fs.statSync(lockPath).ino).toBe(originalInode);
+
+    gateB.resolve();
+    const contenderBResult = await Promise.allSettled([contenderB]);
+    expect(contenderBResult[0]!.status).toBe("rejected");
+    expect((contenderBResult[0] as PromiseRejectedResult).reason).toBeInstanceOf(DatabaseBackupLockError);
+    // C still owns the only lock; no second winner exists.
+    await expect(acquireDatabaseBackupLock(directory)).rejects.toBeInstanceOf(DatabaseBackupLockError);
+    await winnerC.release();
+    expect(fs.statSync(lockPath).ino).toBe(originalInode);
+    expect(fs.readFileSync(lockPath, "utf8")).toBe("");
+  });
+
+  it("three delayed contenders elect exactly one winner on the same stable inode", async () => {
+    const directory = tempDir();
+    const lockPath = path.join(directory, ".paperclip-backup.lock");
+    const ownerA = await acquireDatabaseBackupLock(directory);
+    const originalInode = fs.statSync(lockPath).ino;
+    const openedB = deferred();
+    const openedC = deferred();
+    const openedD = deferred();
+    const gateB = deferred();
+    const gateC = deferred();
+    const gateD = deferred();
+    const contenderB = acquireDatabaseBackupLock(directory, {
+      onLockFileOpened: async () => {
+        openedB.resolve();
+        await gateB.promise;
+      },
+    });
+    const contenderC = acquireDatabaseBackupLock(directory, {
+      onLockFileOpened: async () => {
+        openedC.resolve();
+        await gateC.promise;
+      },
+    });
+    const contenderD = acquireDatabaseBackupLock(directory, {
+      onLockFileOpened: async () => {
+        openedD.resolve();
+        await gateD.promise;
+      },
+    });
+    await Promise.all([openedB.promise, openedC.promise, openedD.promise]);
+    await ownerA.release();
+
+    gateB.resolve();
+    const winnerB = await contenderB;
+    expect(fs.statSync(lockPath).ino).toBe(originalInode);
+    gateC.resolve();
+    gateD.resolve();
+    const results = await Promise.allSettled([contenderC, contenderD]);
+    expect(results.every((result) => result.status === "rejected")).toBe(true);
+    for (const result of results) {
+      expect((result as PromiseRejectedResult).reason).toBeInstanceOf(DatabaseBackupLockError);
+    }
+    await expect(acquireDatabaseBackupLock(directory)).rejects.toBeInstanceOf(DatabaseBackupLockError);
+    await winnerB.release();
+    expect(fs.statSync(lockPath).ino).toBe(originalInode);
+    expect(fs.readFileSync(lockPath, "utf8")).toBe("");
   });
 
   it("keeps PAPERCLIP_DB_BACKUP_PINNED_FILES when the CLI passes an empty pin array", async () => {
