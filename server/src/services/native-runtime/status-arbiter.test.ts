@@ -580,6 +580,23 @@ describe("native status authority", () => {
     });
   });
 
+  it("carries only an explicit blocker question binding into blocked decisions", () => {
+    const questionId = "2cac15d6-3c8e-4053-8f7d-56f1442d8636";
+    const blocker = {
+      boardOwned: false, ownerKind: "user" as const, ownerUserId: "named-member", scope: "current_track" as const,
+      unblockAction: "Answer the pending question",
+    };
+    const blocked = assessment({ reportedDisposition: "blocked", blocker: { ...blocker, awaitingInteractionIds: [questionId] } });
+    expect(arbitrate({ assessment: blocked })).toMatchObject({
+      reasonCode: "current_track_blocker_waiting", awaitingInteractionIds: [questionId],
+    });
+    expect(arbitrate({ assessment: blocked, hasUnresolvedIssueBlockers: true })).toMatchObject({
+      reasonCode: "durable_dependency_blocker_bound", awaitingInteractionIds: [questionId],
+    });
+    expect(arbitrate({ assessment: assessment({ reportedDisposition: "blocked", blocker }) }))
+      .not.toHaveProperty("awaitingInteractionIds");
+  });
+
   it("blocks only for a task-wide blocker with a named owner and action", () => {
     expect(
       arbitrate({

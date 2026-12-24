@@ -142,11 +142,11 @@ describe("classifyNativeEvidence", () => {
         }),
       }),
     } as unknown as Db;
-    const blocked = (owner: Record<string, unknown>, scope = "current_track") => ({
+    const blocked = (owner: Record<string, unknown>, scope = "current_track", extra: Record<string, unknown> = {}) => ({
       reportedWorkDisposition: "blocked",
       summary: "Waiting for review",
       completionClaim: { contractRevision: "1", objectiveSatisfied: false, criteria: [], remainingWork: [{ description: "Review", blocksCompletion: true }] },
-      blocker: { reasonCode: "review_required", owner, unblockAction: "Review the draft.", scope },
+      blocker: { reasonCode: "review_required", owner, unblockAction: "Review the draft.", scope, ...extra },
     });
 
     it("keeps the agent the report names, resolved from its short name", async () => {
@@ -161,6 +161,19 @@ describe("classifyNativeEvidence", () => {
       expect(assessment.blocker).toEqual({
         unblockAction: "Review the draft.", boardOwned: true, ownerKind: "user", ownerAgentId: null, scope: "task_wide",
       });
+    });
+
+    it("keeps only a single explicit question binding from the blocker result", async () => {
+      const questionId = "2CAC15D6-3C8E-4053-8F7D-56F1442D8636";
+      const bound = await classifyNativeEvidence({ ...input, db: agentsDb,
+        result: blocked({ kind: "user", name: "Avery Example" }, "task_wide", { awaitingInteractionIds: [questionId] }) });
+      expect(bound.blocker).toMatchObject({ awaitingInteractionIds: [questionId.toLowerCase()] });
+
+      for (const invalid of [[], [questionId, reviewerId], ["not-a-uuid"], "not-an-array"]) {
+        const unbound = await classifyNativeEvidence({ ...input, db: agentsDb,
+          result: blocked({ kind: "user", name: "Avery Example" }, "task_wide", { awaitingInteractionIds: invalid }) });
+        expect(unbound.blocker?.awaitingInteractionIds).toBeUndefined();
+      }
     });
   });
 });

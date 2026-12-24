@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, completionContracts, createDb, heartbeatRuns, issueRelations, issues,
+import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, completionContracts, createDb, heartbeatRuns, issueComments, issueRelations, issueThreadInteractions, issues,
   nativeRunFinalizations, statusDecisions } from "@paperclipai/db";
 import type { ControlPlanePort, NativeExecutionInputV1, PrpStructuredRunResult, PrpTerminalState } from "@paperclipai/paperclip-runner";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
@@ -23,6 +23,8 @@ import { heartbeatService } from "../heartbeat.js";
 import { attentionService } from "../attention.js";
 import * as statusCommitter from "./status-decision-committer.js";
 import * as evidenceClassifier from "./evidence-classifier.js";
+import { agentBlockingQuestionState } from "../blocked-question-answer.js";
+import { AGENT_PENDING_QUESTION_PROVENANCE } from "../blocked-question-proof.js";
 
 type Blocker = NonNullable<PrpStructuredRunResult["blocker"]>;
 
@@ -259,6 +261,61 @@ describe("native run that reports a task-wide blocker it owns", () => {
       await db.update(companyMemberships).set({ status: "active" }).where(and(
         eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalId, namedUserId)));
     }
+  }, 120_000);
+
+  it("binds a native blocked report to a question only when the blocker explicitly names that sole pending question", async () => {
+    const issueId = await createTask();
+    const questionId = randomUUID();
+    const runId = randomUUID();
+    const blocked = await runTurn(issueId, { blocker: { ...selfBlocker, scope: "current_track",
+      owner: { kind: "user", name: "Dependency Reviewer" }, reasonCode: "approval_required",
+      unblockAction: "Wait for the dependency decision.", awaitingInteractionIds: [questionId] } }, runId, async () => {
+      await db.insert(issueThreadInteractions).values({
+        id: questionId, companyId, issueId, kind: "ask_user_questions", status: "pending",
+        continuationPolicy: "wake_assignee", createdByAgentId: agentId, sourceRunId: runId,
+        title: "Pending question", payload: { version: 1, questions: [] }, createdAt: new Date(Date.now() - 1_000),
+      });
+      await db.insert(issueComments).values({
+        companyId, issueId, authorType: "user", authorUserId: namedUserId,
+        body: "Continue with the other dependency.", createdAt: new Date(),
+      });
+    });
+    expect(blocked.decision.reasonCode).toBe("current_track_blocker_waiting");
+    expect(blocked.decision.decisionJson).toMatchObject({
+      awaitingInteractionIds: [questionId],
+      awaitingInteractionProvenance: AGENT_PENDING_QUESTION_PROVENANCE,
+    });
+    await db.update(issueThreadInteractions).set({
+      status: "answered", resolvedByUserId: namedUserId, resolvedAt: new Date(),
+    }).where(eq(issueThreadInteractions.id, questionId));
+    await expect(agentBlockingQuestionState(db, { companyId, issueId, agentId, context: {
+      issueId, mutation: "interaction", interactionId: questionId, interactionStatus: "answered",
+    } })).resolves.toEqual({ lastStatusDecisionId: blocked.decision.id, statusVersion: blocked.issue.statusVersion });
+
+    const unrelatedIssueId = await createTask();
+    const unrelatedQuestionId = randomUUID();
+    const unrelatedRunId = randomUUID();
+    const unrelated = await runTurn(unrelatedIssueId, { blocker: { ...selfBlocker, scope: "current_track",
+      owner: { kind: "user", name: "Dependency Reviewer" }, reasonCode: "approval_required",
+      unblockAction: "Wait for the external dependency decision." } }, unrelatedRunId, async () => {
+      await db.insert(issueThreadInteractions).values({
+        id: unrelatedQuestionId, companyId, issueId: unrelatedIssueId, kind: "ask_user_questions", status: "pending",
+        continuationPolicy: "wake_assignee", createdByAgentId: agentId, sourceRunId: unrelatedRunId,
+        title: "Unrelated pending question", payload: { version: 1, questions: [] }, createdAt: new Date(Date.now() - 1_000),
+      });
+      await db.insert(issueComments).values({
+        companyId, issueId: unrelatedIssueId, authorType: "user", authorUserId: namedUserId,
+        body: "Continue with the external dependency.", createdAt: new Date(),
+      });
+    });
+    expect(unrelated.decision.reasonCode).toBe("current_track_blocker_waiting");
+    expect(unrelated.decision.decisionJson).not.toHaveProperty("awaitingInteractionIds");
+    await db.update(issueThreadInteractions).set({
+      status: "answered", resolvedByUserId: namedUserId, resolvedAt: new Date(),
+    }).where(eq(issueThreadInteractions.id, unrelatedQuestionId));
+    await expect(agentBlockingQuestionState(db, { companyId, issueId: unrelatedIssueId, agentId, context: {
+      issueId: unrelatedIssueId, mutation: "interaction", interactionId: unrelatedQuestionId, interactionStatus: "answered",
+    } })).resolves.toBeNull();
   }, 120_000);
 
   it("continues a tool-output blocker in a fresh session, and the continuation finishes the task", async () => {
