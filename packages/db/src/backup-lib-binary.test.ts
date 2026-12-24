@@ -1,9 +1,9 @@
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { gunzipSync } from "node:zlib";
 import { describe, expect, it, vi } from "vitest";
-import { runDatabaseBackup } from "./backup-lib.js";
+import { runDatabaseBackup, verifyDatabaseBackupArchive } from "./backup-lib.js";
 
 const transport = vi.hoisted(() => ({ rows: [] as unknown[][], projection: "", end: vi.fn() }));
 vi.mock("postgres", () => ({
@@ -63,5 +63,29 @@ describe("JavaScript backup binary SQL", () => {
       expect(transport.projection).toBe('SELECT "bytes", "payloads"::text AS "payloads", "metadata", "redacted"::text AS "redacted" FROM "public"."binary_fixture"');
       expect(transport.end).toHaveBeenCalledTimes(1);
     } finally { await rm(directory, { recursive: true, force: true }); }
+  });
+
+  it("publishes a JS backup atomically, releases the lock, and pins the verified archive", async () => {
+    const directory = await mkdtemp(path.join(os.tmpdir(), "backup-atomic-sql-"));
+    try {
+      transport.rows = [[Buffer.from([0, 255]), "{}", {}, "{}"]];
+      const result = await runDatabaseBackup({
+        connectionString: "postgres://unused/atomic_test",
+        backupDir: directory,
+        backupEngine: "javascript",
+        retention: { dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 1 },
+        filenamePrefix: "atomic",
+      });
+      expect(result.prunedCount).toBe(0);
+      expect(result.prunePlan?.pinnedLatestHealthy).toBe(path.basename(result.backupFile));
+      expect(result.prunePlan?.keep.map((entry) => entry.name)).toEqual([path.basename(result.backupFile)]);
+      expect(await readdir(directory)).toEqual([path.basename(result.backupFile)]);
+      await expect(verifyDatabaseBackupArchive(result.backupFile)).resolves.toMatchObject({
+        sizeBytes: result.sizeBytes,
+      });
+    } finally {
+      transport.rows = [];
+      await rm(directory, { recursive: true, force: true });
+    }
   });
 });

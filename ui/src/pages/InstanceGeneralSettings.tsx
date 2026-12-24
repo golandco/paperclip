@@ -184,8 +184,10 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
             <h2 className="text-sm font-semibold">Backup retention</h2>
             <p className="max-w-2xl text-sm text-muted-foreground">
               Configure how long automatic database backups are retained. Backups run roughly
-              every hour and are compressed with gzip. Within the daily window all backups are
-              kept; beyond that, one backup per week and one per month are preserved.
+              every hour and are compressed with gzip. Paperclip keeps every backup from the last
+              24 hours, then one backup per day for the selected number of days, one per week for
+              the selected number of weeks, and one per month for the selected number of months.
+              The newest verified backup is always retained.
             </p>
           </div>
 
