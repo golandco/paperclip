@@ -379,6 +379,21 @@ describe.skipIf(!postgres.supported)("heartbeat scheduling database boundary", (
     expect(await f.scheduler.tickTimers(now)).toEqual({ checked: 1, enqueued: 1, skipped: 0 });
   });
 
+  it("keeps a due monitor scheduled while a legacy run owns the issue and triggers it once after settle", async () => {
+    const f = await fixture("opencode_local");
+    const [run] = await db.insert(heartbeatRuns).values({
+      companyId: f.company.id, agentId: f.agent.id, issueId: f.issue.id,
+      runtimeMode: "legacy", status: "running", contextSnapshot: { issueId: f.issue.id, source: "issue.monitor" },
+    }).returning();
+    expect(await f.scheduler.tickTimers(now)).toEqual({ checked: 0, enqueued: 0, skipped: 0 });
+    expect(f.deps.enqueueWakeup).not.toHaveBeenCalled();
+    expect(await readIssue(f.issue.id)).toMatchObject({ monitorNextCheckAt: dueAt, monitorWakeRequestedAt: null });
+    await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, run!.id));
+    expect(await f.scheduler.tickTimers(now)).toEqual({ checked: 1, enqueued: 1, skipped: 0 });
+    expect(f.deps.enqueueWakeup).toHaveBeenCalledTimes(1);
+    expect(await readIssue(f.issue.id)).toMatchObject({ monitorNextCheckAt: null, monitorAttemptCount: 1 });
+  });
+
   it("keeps a due monitor until a terminal native run finishes finalization", async () => {
     const f = await fixture();
     const [run] = await db.insert(heartbeatRuns).values({
