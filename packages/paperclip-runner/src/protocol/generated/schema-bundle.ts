@@ -4817,6 +4817,17 @@ export const resultSchema = {
             "current_track",
             "task_wide"
           ]
+        },
+        "awaitingInteractionIds": {
+          "type": "array",
+          "description": "Only when this blocker is waiting on a pending ordinary question created by this run, include that exact ask_user_questions interaction UUID. Omit for unrelated blockers or dependencies; never infer from other pending questions.",
+          "items": {
+            "type": "string",
+            "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+          },
+          "minItems": 1,
+          "maxItems": 1,
+          "uniqueItems": true
         }
       },
       "additionalProperties": true
