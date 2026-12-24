@@ -1,5 +1,6 @@
 import { constants, createReadStream, createWriteStream, existsSync, unlinkSync } from "node:fs";
 import { link, lstat, mkdir, open, readFile, readdir, rename, rm, stat, unlink } from "node:fs/promises";
+import type { FileHandle } from "node:fs/promises";
 import { hostname } from "node:os";
 import { basename, dirname, resolve } from "node:path";
 import { createInterface } from "node:readline";
@@ -392,47 +393,86 @@ function lockOwnerLabel(record: BackupLockRecord | null): string {
     : "";
 }
 
-async function ensureBackupLockFile(lockPath: string): Promise<void> {
-  const handle = await open(
-    lockPath,
-    constants.O_CREAT | constants.O_RDWR | constants.O_NOFOLLOW,
-    0o600,
-  );
-  await handle.close();
+async function readBackupLockRecordText(handle: FileHandle): Promise<string> {
+  const info = await handle.stat();
+  if (!info.isFile() || info.size <= 0) return "";
+  const length = Math.min(info.size, 64 * 1024);
+  const buffer = Buffer.alloc(length);
+  const { bytesRead } = await handle.read(buffer, 0, length, 0);
+  return buffer.subarray(0, bytesRead).toString("utf8");
 }
 
-async function writeBackupLockRecord(lockPath: string, record: BackupLockRecord): Promise<void> {
-  const handle = await open(lockPath, constants.O_WRONLY | constants.O_TRUNC | constants.O_NOFOLLOW);
+async function writeBackupLockRecord(
+  handle: FileHandle,
+  record: BackupLockRecord | null,
+): Promise<void> {
+  await handle.truncate(0);
+  if (record) {
+    const payload = Buffer.from(JSON.stringify(record), "utf8");
+    let offset = 0;
+    while (offset < payload.length) {
+      const { bytesWritten } = await handle.write(
+        payload,
+        offset,
+        payload.length - offset,
+        offset,
+      );
+      if (bytesWritten <= 0) throw new Error("failed to write backup lock diagnostic record");
+      offset += bytesWritten;
+    }
+  }
+  await handle.sync();
+}
+
+async function isBackupLockOwnerLive(
+  record: BackupLockRecord,
+  currentBootId: string | null,
+): Promise<boolean> {
+  if (record.bootId && currentBootId && record.bootId !== currentBootId) {
+    return false;
+  }
+  if (record.hostname !== hostname()) {
+    // Without a confirmed reboot we cannot inspect another host's PID table;
+    // fail closed instead of overwriting a possibly live legacy owner.
+    return true;
+  }
+  if (record.processStartTime) {
+    const currentStartTime = await readLinuxProcessStartTime(record.pid);
+    return currentStartTime !== null && currentStartTime === record.processStartTime;
+  }
+  if (process.platform === "linux") {
+    return (await readLinuxProcessStartTime(record.pid)) !== null;
+  }
   try {
-    await handle.writeFile(JSON.stringify(record), "utf8");
-    await handle.sync();
-  } finally {
-    await handle.close();
+    process.kill(record.pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
   }
 }
 
-type FlockHelperResult =
-  | { kind: "acquired"; release: () => Promise<void> }
+type FlockAttemptResult =
+  | { kind: "acquired" }
   | { kind: "locked" }
   | { kind: "unavailable" };
 
 /**
- * Hold an OS advisory lock using the util-linux `flock` helper. The child owns
- * the kernel lock and blocks on stdin until release; if this process dies, its
- * pipe closes and the lock is released automatically. No stale-lock pathname
- * reclamation or unlink race exists.
+ * Apply an exclusive `flock` to an already-open lock-file handle by asking the
+ * util-linux helper to lock inherited fd 3. The kernel lock is attached to this
+ * open file description and remains held through `handle`; when the process
+ * exits or closes the handle, the kernel releases it. The lock pathname itself
+ * is never unlinked or renamed, so every contender locks the same inode.
  */
-async function acquireFlockHelper(lockPath: string): Promise<FlockHelperResult> {
+async function tryFlockOnHandle(handle: FileHandle): Promise<FlockAttemptResult> {
   return await new Promise((resolve, reject) => {
     let settled = false;
-    let stdout = "";
     let stderr = "";
     const child = spawn(
       "flock",
-      ["-n", "-E", String(BACKUP_FLOCK_EXIT_LOCKED), lockPath, "sh", "-c", "printf 'LOCKED\\n'; exec cat"],
-      { stdio: ["pipe", "pipe", "pipe"] },
+      ["-n", "-E", String(BACKUP_FLOCK_EXIT_LOCKED), "3"],
+      { stdio: ["ignore", "ignore", "pipe", handle.fd] },
     );
-    const resolveOnce = (value: FlockHelperResult) => {
+    const resolveOnce = (value: FlockAttemptResult) => {
       if (settled) return;
       settled = true;
       resolve(value);
@@ -442,126 +482,28 @@ async function acquireFlockHelper(lockPath: string): Promise<FlockHelperResult> 
       settled = true;
       reject(error);
     };
-    const releaseChild = async () => {
-      if (child.exitCode !== null || child.signalCode !== null) return;
-      const exited = new Promise<void>((done) => {
-        child.once("exit", () => done());
-      });
-      try {
-        child.stdin?.end();
-      } catch {
-        // Closing stdin is best-effort; the timeout below kills a stuck helper.
-      }
-      const timeout = new Promise<void>((done) => {
-        const timer = setTimeout(() => {
-          try {
-            child.kill("SIGTERM");
-          } catch {
-            // The helper may already have exited.
-          }
-          done();
-        }, 2000);
-        timer.unref();
-      });
-      await Promise.race([exited, timeout]);
-      child.stdout?.destroy();
-      child.stderr?.destroy();
-    };
-
-    child.stdout?.on("data", (chunk) => {
-      stdout += chunk.toString();
-      if (!stdout.includes("LOCKED\n") || settled) return;
-      settled = true;
-      child.removeAllListeners("error");
-      child.on("error", () => {});
-      resolve({
-        kind: "acquired",
-        release: async () => {
-          // Unlink the pathname while we still hold the kernel lock, so a
-          // concurrent contender can never have its fresh lock deleted.
-          if (child.exitCode === null && child.signalCode === null) {
-            await unlink(lockPath).catch((error: NodeJS.ErrnoException) => {
-              if (error.code !== "ENOENT") throw error;
-            });
-          }
-          await releaseChild();
-        },
-      });
-    });
     child.stderr?.on("data", (chunk) => {
       stderr += chunk.toString();
     });
     child.on("error", (error) => {
-      if (settled) return;
       if ((error as NodeJS.ErrnoException).code === "ENOENT") {
         resolveOnce({ kind: "unavailable" });
       } else {
         rejectOnce(error);
       }
     });
-    child.on("exit", (code) => {
-      if (settled) return;
-      if (code === BACKUP_FLOCK_EXIT_LOCKED) {
+    child.on("exit", (code, signal) => {
+      if (code === 0) {
+        resolveOnce({ kind: "acquired" });
+      } else if (code === BACKUP_FLOCK_EXIT_LOCKED) {
         resolveOnce({ kind: "locked" });
       } else {
         rejectOnce(new Error(
-          `flock helper exited with code ${String(code)}${stderr.trim() ? `: ${stderr.trim()}` : ""}`,
+          `flock helper failed (${code === null ? `signal ${String(signal)}` : `exit ${code}`})${stderr.trim() ? `: ${stderr.trim()}` : ""}`,
         ));
       }
     });
   });
-}
-
-async function acquirePortableExclusiveLock(
-  lockPath: string,
-  directory: string,
-  token: string,
-  record: BackupLockRecord,
-): Promise<BackupLockHandle> {
-  let handle;
-  try {
-    handle = await open(
-      lockPath,
-      constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
-      0o600,
-    );
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-    let owner: BackupLockRecord | null = null;
-    try {
-      owner = parseBackupLockRecord(await readFile(lockPath, "utf8"));
-    } catch {
-      // An unreadable lock is reported as held.
-    }
-    throw new DatabaseBackupLockError(
-      `Database backup lock is already held${lockOwnerLabel(owner)}; stale lock files on this platform require manual removal after confirming no backup is running`,
-      lockPath,
-    );
-  }
-  try {
-    await handle.writeFile(JSON.stringify(record), "utf8");
-    await handle.sync();
-    await handle.close();
-  } catch (error) {
-    await handle.close().catch(() => {});
-    await unlink(lockPath).catch(() => {});
-    throw error;
-  }
-  await syncDirectory(directory).catch(() => {});
-  return {
-    lockPath,
-    release: async () => {
-      try {
-        const current = parseBackupLockRecord(await readFile(lockPath, "utf8"));
-        if (current?.token !== token) return;
-        await unlink(lockPath);
-        await syncDirectory(directory).catch(() => {});
-      } catch {
-        // Best-effort release: an absent or unreadable lock cannot be
-        // proven to be ours, and release must not mask the backup result.
-      }
-    },
-  };
 }
 
 async function cleanupStaleBackupTempFiles(backupDir: string, now: Date): Promise<void> {
@@ -589,17 +531,27 @@ async function cleanupStaleBackupTempFiles(backupDir: string, now: Date): Promis
   }
 }
 
+export type AcquireDatabaseBackupLockOptions = {
+  now?: Date;
+  /**
+   * @internal Deterministic test hook invoked after the stable lock inode is
+   * opened and verified, immediately before the kernel `flock` attempt.
+   */
+  onLockFileOpened?: () => void | Promise<void>;
+};
+
 /**
  * Cross-process backup lock inside the backup directory. On Linux the lock is
- * an OS advisory `flock` held by a helper process, released automatically if
- * the lock owner crashes; no stale pathname reclamation race exists. A fresh
- * contender never unlinks a lock it did not prove is stale. On platforms
- * without `flock`, acquisition fails closed via O_EXCL and requires manual
- * stale-lock cleanup rather than risking a time-of-check/time-of-use race.
+ * an OS advisory `flock` attached to a stable lock inode that is never
+ * unlinked or renamed, including on release and crash recovery. The kernel
+ * releases the lock when the owning process closes the handle or exits. The
+ * diagnostic JSON record lives in the same inode and is overwritten/cleared
+ * only while the exclusive kernel lock is held. Platforms without `flock`
+ * fail closed instead of falling back to a mixed non-flock locking mode.
  */
 export async function acquireDatabaseBackupLock(
   backupDir: string,
-  options: { now?: Date; staleMs?: number } = {},
+  options: AcquireDatabaseBackupLockOptions = {},
 ): Promise<BackupLockHandle> {
   const directory = resolve(backupDir);
   await mkdir(directory, { recursive: true });
@@ -618,31 +570,118 @@ export async function acquireDatabaseBackupLock(
   };
 
   if (!hasFlockCommand()) {
-    return acquirePortableExclusiveLock(lockPath, directory, token, record);
+    throw new DatabaseBackupLockError(
+      "Database backup lock requires the util-linux `flock` helper; refusing backup/prune without a stable process-owned lock",
+      lockPath,
+    );
   }
-  await ensureBackupLockFile(lockPath);
-  const flock = await acquireFlockHelper(lockPath);
-  if (flock.kind === "unavailable") {
-    throw new Error("flock helper became unavailable after preflight check");
-  }
-  if (flock.kind === "locked") {
-    let owner: BackupLockRecord | null = null;
-    try {
-      owner = parseBackupLockRecord(await readFile(lockPath, "utf8"));
-    } catch {
-      // An unreadable lock is reported as held.
+
+  let handle: FileHandle;
+  try {
+    handle = await open(
+      lockPath,
+      constants.O_RDWR | constants.O_CREAT | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+      0o600,
+    );
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ELOOP") {
+      throw new DatabaseBackupLockError(
+        "Database backup lock path is a symbolic link; refusing to lock",
+        lockPath,
+      );
     }
-    throw new DatabaseBackupLockError(`Database backup lock is already held${lockOwnerLabel(owner)}`, lockPath);
+    throw error;
   }
 
   try {
-    await writeBackupLockRecord(lockPath, record);
+    const info = await handle.stat();
+    if (!info.isFile()) {
+      throw new DatabaseBackupLockError("Database backup lock path is not a regular file", lockPath);
+    }
+    const pathInfoBefore = await lstat(lockPath);
+    if (
+      !pathInfoBefore.isFile()
+      || pathInfoBefore.dev !== info.dev
+      || pathInfoBefore.ino !== info.ino
+    ) {
+      throw new DatabaseBackupLockError(
+        "Database backup lock pathname changed while opening stable lock inode",
+        lockPath,
+      );
+    }
+
+    if (options.onLockFileOpened) await options.onLockFileOpened();
+    const flock = await tryFlockOnHandle(handle);
+    if (flock.kind === "unavailable") {
+      throw new DatabaseBackupLockError(
+        "OS flock helper became unavailable after preflight check; refusing backup/prune without a stable process-owned lock",
+        lockPath,
+      );
+    }
+    if (flock.kind === "locked") {
+      const rawOwner = await readBackupLockRecordText(handle).catch(() => "");
+      const owner = rawOwner.trim() ? parseBackupLockRecord(rawOwner) : null;
+      throw new DatabaseBackupLockError(
+        `Database backup lock is already held${lockOwnerLabel(owner)}`,
+        lockPath,
+      );
+    }
+
+    let pathInfoAfter;
+    try {
+      pathInfoAfter = await lstat(lockPath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        throw new DatabaseBackupLockError(
+          "Database backup lock pathname disappeared while acquiring stable lock inode",
+          lockPath,
+        );
+      }
+      throw error;
+    }
+    if (
+      !pathInfoAfter.isFile()
+      || pathInfoAfter.dev !== info.dev
+      || pathInfoAfter.ino !== info.ino
+    ) {
+      throw new DatabaseBackupLockError(
+        "Database backup lock pathname was replaced while acquiring stable lock inode",
+        lockPath,
+      );
+    }
+
+    const rawExisting = await readBackupLockRecordText(handle);
+    const existing = rawExisting.trim() ? parseBackupLockRecord(rawExisting) : null;
+    if (existing && await isBackupLockOwnerLive(existing, bootId)) {
+      throw new DatabaseBackupLockError(
+        `Database backup lock pathname has a live legacy owner${lockOwnerLabel(existing)}; refusing mixed lock modes`,
+        lockPath,
+      );
+    }
+
+    await writeBackupLockRecord(handle, record);
     await syncDirectory(directory).catch(() => {});
+    let released = false;
+    return {
+      lockPath,
+      release: async () => {
+        if (released) return;
+        released = true;
+        try {
+          // Clear only the diagnostic record under the still-held kernel lock;
+          // the stable inode and pathname are intentionally preserved.
+          await writeBackupLockRecord(handle, null);
+        } catch {
+          // Best-effort diagnostic cleanup; closing the handle still releases
+          // the kernel lock and must not mask the backup/prune result.
+        }
+        await handle.close().catch(() => {});
+      },
+    };
   } catch (error) {
-    await flock.release().catch(() => {});
+    await handle.close().catch(() => {});
     throw error;
   }
-  return { lockPath, release: flock.release };
 }
 
 /**

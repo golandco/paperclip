@@ -79,7 +79,10 @@ describe("JavaScript backup binary SQL", () => {
       expect(result.prunedCount).toBe(0);
       expect(result.prunePlan?.pinnedLatestHealthy).toBe(path.basename(result.backupFile));
       expect(result.prunePlan?.keep.map((entry) => entry.name)).toEqual([path.basename(result.backupFile)]);
-      expect(await readdir(directory)).toEqual([path.basename(result.backupFile)]);
+      expect((await readdir(directory)).sort()).toEqual(
+        [".paperclip-backup.lock", path.basename(result.backupFile)].sort(),
+      );
+      expect(await readFile(path.join(directory, ".paperclip-backup.lock"), "utf8")).toBe("");
       await expect(verifyDatabaseBackupArchive(result.backupFile)).resolves.toMatchObject({
         sizeBytes: result.sizeBytes,
       });
