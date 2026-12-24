@@ -123,7 +123,10 @@ export type RunDatabaseBackupResult = {
 };
 
 type BackupLockRecord = {
-  version: 1;
+  /** Version 2 records are written only by the stable-inode lock. */
+  version: 1 | 2;
+  /** Version 2 distinguishes an owned lock from a cleanly released marker. */
+  state?: "held" | "idle";
   pid: number;
   hostname: string;
   token: string;
@@ -325,7 +328,8 @@ function parseBackupLockRecord(raw: string): BackupLockRecord | null {
     const parsed = JSON.parse(raw) as Partial<BackupLockRecord> | null;
     if (
       !parsed
-      || parsed.version !== 1
+      || (parsed.version !== 1 && parsed.version !== 2)
+      || (parsed.version === 2 && parsed.state !== "held" && parsed.state !== "idle")
       || typeof parsed.pid !== "number"
       || typeof parsed.hostname !== "string"
       || typeof parsed.token !== "string"
@@ -354,18 +358,45 @@ async function readLinuxBootId(): Promise<string | null> {
   return cachedLinuxBootId;
 }
 
-async function readLinuxProcessStartTime(pid: number): Promise<string | null> {
-  if (process.platform !== "linux" || !Number.isInteger(pid) || pid <= 0) return null;
+type ProcessStartTimeLookup =
+  | { kind: "found"; startTime: string }
+  | { kind: "missing" }
+  | { kind: "unknown" };
+
+async function readLinuxProcessStartTimeDetailed(pid: number): Promise<ProcessStartTimeLookup> {
+  if (process.platform !== "linux") return { kind: "unknown" };
+  if (!Number.isInteger(pid) || pid <= 0) return { kind: "unknown" };
   try {
     const raw = await readFile(`/proc/${pid}/stat`, "utf8");
     const close = raw.lastIndexOf(")");
-    if (close < 0) return null;
+    if (close < 0) return { kind: "unknown" };
     const fields = raw.slice(close + 1).trim().split(/\s+/);
     // /proc/<pid>/stat after "(comm)": fields[0] is state (field 3);
     // starttime is field 22, therefore index 19.
-    return fields[19] ?? null;
-  } catch {
-    return null;
+    const startTime = fields[19];
+    return startTime ? { kind: "found", startTime } : { kind: "unknown" };
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ESRCH") return { kind: "missing" };
+    return { kind: "unknown" };
+  }
+}
+
+async function readLinuxProcessStartTime(pid: number): Promise<string | null> {
+  const lookup = await readLinuxProcessStartTimeDetailed(pid);
+  return lookup.kind === "found" ? lookup.startTime : null;
+}
+
+function processExistsBySignal(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return true;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    // ESRCH is the only positive proof that the PID is gone. EPERM or any
+    // unexpected error (hidden /proc, namespace change) fails closed.
+    return code !== "ESRCH";
   }
 }
 
@@ -428,27 +459,22 @@ async function isBackupLockOwnerLive(
   record: BackupLockRecord,
   currentBootId: string | null,
 ): Promise<boolean> {
+  // A boot id only proves a reboot on the same hostname. Records from another
+  // host/directory mount are unverifiable here, so fail closed.
+  if (record.hostname !== hostname()) return true;
   if (record.bootId && currentBootId && record.bootId !== currentBootId) {
     return false;
   }
-  if (record.hostname !== hostname()) {
-    // Without a confirmed reboot we cannot inspect another host's PID table;
-    // fail closed instead of overwriting a possibly live legacy owner.
-    return true;
-  }
   if (record.processStartTime) {
-    const currentStartTime = await readLinuxProcessStartTime(record.pid);
-    return currentStartTime !== null && currentStartTime === record.processStartTime;
+    const lookup = await readLinuxProcessStartTimeDetailed(record.pid);
+    if (lookup.kind === "found") {
+      return lookup.startTime === record.processStartTime;
+    }
+    // Missing/unreadable /proc is not proof of death: confirm with a signal
+    // probe; ESRCH is the only positive evidence that the owner exited.
+    return processExistsBySignal(record.pid);
   }
-  if (process.platform === "linux") {
-    return (await readLinuxProcessStartTime(record.pid)) !== null;
-  }
-  try {
-    process.kill(record.pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "EPERM";
-  }
+  return processExistsBySignal(record.pid);
 }
 
 type FlockAttemptResult =
@@ -545,9 +571,10 @@ export type AcquireDatabaseBackupLockOptions = {
  * an OS advisory `flock` attached to a stable lock inode that is never
  * unlinked or renamed, including on release and crash recovery. The kernel
  * releases the lock when the owning process closes the handle or exits. The
- * diagnostic JSON record lives in the same inode and is overwritten/cleared
- * only while the exclusive kernel lock is held. Platforms without `flock`
- * fail closed instead of falling back to a mixed non-flock locking mode.
+ * diagnostic JSON record (version 2, held/idle) lives in the same stable inode
+ * and is written only while the exclusive kernel lock is held. Pre-existing
+ * empty/unparseable legacy records and live legacy v1 owners fail closed;
+ * platforms without `flock` fail closed instead of mixing lock modes.
  */
 export async function acquireDatabaseBackupLock(
   backupDir: string,
@@ -560,7 +587,8 @@ export async function acquireDatabaseBackupLock(
   const bootId = await readLinuxBootId();
   const processStartTime = await readLinuxProcessStartTime(process.pid);
   const record: BackupLockRecord = {
-    version: 1,
+    version: 2,
+    state: "held",
     pid: process.pid,
     hostname: hostname(),
     token,
@@ -570,25 +598,51 @@ export async function acquireDatabaseBackupLock(
   };
 
   if (!hasFlockCommand()) {
-    throw new DatabaseBackupLockError(
+    throw new Error(
       "Database backup lock requires the util-linux `flock` helper; refusing backup/prune without a stable process-owned lock",
-      lockPath,
     );
   }
 
   let handle: FileHandle;
+  let created = false;
   try {
-    handle = await open(
-      lockPath,
-      constants.O_RDWR | constants.O_CREAT | constants.O_NOFOLLOW | constants.O_NONBLOCK,
-      0o600,
-    );
+    // O_EXCL distinguishes a brand-new stable lock inode (which we are about
+    // to initialize) from a pre-existing empty legacy O_EXCL lock file, which
+    // must fail closed rather than be overwritten.
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        handle = await open(
+          lockPath,
+          constants.O_RDWR
+            | constants.O_CREAT
+            | constants.O_EXCL
+            | constants.O_NOFOLLOW
+            | constants.O_NONBLOCK,
+          0o600,
+        );
+        created = true;
+        break;
+      } catch (createError) {
+        const createCode = (createError as NodeJS.ErrnoException).code;
+        if (createCode !== "EEXIST") throw createError;
+        try {
+          handle = await open(
+            lockPath,
+            constants.O_RDWR | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+          );
+          created = false;
+          break;
+        } catch (openError) {
+          if ((openError as NodeJS.ErrnoException).code === "ENOENT" && attempt < 2) {
+            continue;
+          }
+          throw openError;
+        }
+      }
+    }
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ELOOP") {
-      throw new DatabaseBackupLockError(
-        "Database backup lock path is a symbolic link; refusing to lock",
-        lockPath,
-      );
+      throw new Error("Database backup lock path is a symbolic link; refusing to lock");
     }
     throw error;
   }
@@ -596,7 +650,7 @@ export async function acquireDatabaseBackupLock(
   try {
     const info = await handle.stat();
     if (!info.isFile()) {
-      throw new DatabaseBackupLockError("Database backup lock path is not a regular file", lockPath);
+      throw new Error("Database backup lock path is not a regular file");
     }
     const pathInfoBefore = await lstat(lockPath);
     if (
@@ -604,18 +658,14 @@ export async function acquireDatabaseBackupLock(
       || pathInfoBefore.dev !== info.dev
       || pathInfoBefore.ino !== info.ino
     ) {
-      throw new DatabaseBackupLockError(
-        "Database backup lock pathname changed while opening stable lock inode",
-        lockPath,
-      );
+      throw new Error("Database backup lock pathname changed while opening stable lock inode");
     }
 
     if (options.onLockFileOpened) await options.onLockFileOpened();
     const flock = await tryFlockOnHandle(handle);
     if (flock.kind === "unavailable") {
-      throw new DatabaseBackupLockError(
+      throw new Error(
         "OS flock helper became unavailable after preflight check; refusing backup/prune without a stable process-owned lock",
-        lockPath,
       );
     }
     if (flock.kind === "locked") {
@@ -632,9 +682,8 @@ export async function acquireDatabaseBackupLock(
       pathInfoAfter = await lstat(lockPath);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-        throw new DatabaseBackupLockError(
+        throw new Error(
           "Database backup lock pathname disappeared while acquiring stable lock inode",
-          lockPath,
         );
       }
       throw error;
@@ -644,19 +693,35 @@ export async function acquireDatabaseBackupLock(
       || pathInfoAfter.dev !== info.dev
       || pathInfoAfter.ino !== info.ino
     ) {
-      throw new DatabaseBackupLockError(
+      throw new Error(
         "Database backup lock pathname was replaced while acquiring stable lock inode",
-        lockPath,
       );
     }
 
-    const rawExisting = await readBackupLockRecordText(handle);
-    const existing = rawExisting.trim() ? parseBackupLockRecord(rawExisting) : null;
-    if (existing && await isBackupLockOwnerLive(existing, bootId)) {
-      throw new DatabaseBackupLockError(
-        `Database backup lock pathname has a live legacy owner${lockOwnerLabel(existing)}; refusing mixed lock modes`,
-        lockPath,
-      );
+    if (!created) {
+      const rawExisting = await readBackupLockRecordText(handle);
+      if (!rawExisting.trim()) {
+        throw new Error(
+          "Database backup lock file is empty; refusing to overwrite a possible just-created legacy O_EXCL lock",
+        );
+      }
+      const existing = parseBackupLockRecord(rawExisting);
+      if (!existing) {
+        throw new Error(
+          "Database backup lock record is unparseable/partial; refusing to mix lock modes",
+        );
+      }
+      // Version 2 records belong to this stable-flock scheme. Reaching this
+      // point proves the kernel flock was free, so any v2 record (including a
+      // held marker left by a failed release clear) is stale and safe to
+      // replace. Only legacy version 1 records need a liveness check because
+      // the old O_EXCL mode did not participate in flock.
+      if (existing.version === 1 && await isBackupLockOwnerLive(existing, bootId)) {
+        throw new DatabaseBackupLockError(
+          `Database backup lock pathname has a live legacy owner${lockOwnerLabel(existing)}; refusing mixed lock modes`,
+          lockPath,
+        );
+      }
     }
 
     await writeBackupLockRecord(handle, record);
@@ -668,12 +733,13 @@ export async function acquireDatabaseBackupLock(
         if (released) return;
         released = true;
         try {
-          // Clear only the diagnostic record under the still-held kernel lock;
-          // the stable inode and pathname are intentionally preserved.
-          await writeBackupLockRecord(handle, null);
+          // Replace the diagnostic record with an explicit idle marker under
+          // the still-held kernel lock; the stable inode/pathname stay intact.
+          await writeBackupLockRecord(handle, { ...record, state: "idle" });
         } catch {
-          // Best-effort diagnostic cleanup; closing the handle still releases
-          // the kernel lock and must not mask the backup/prune result.
+          // Best-effort idle marker: closing the handle still releases the
+          // kernel lock and a leftover v2 held marker is safe to replace on
+          // the next acquisition because kernel flock already proved it stale.
         }
         await handle.close().catch(() => {});
       },

@@ -42,13 +42,14 @@ atomically renamed to its final `.sql.gz` name. A cross-process OS advisory
 lock on a stable `.paperclip-backup.lock` inode (Linux `flock` inherited by the
 lock handle) serializes backup and prune runs. The lock inode is never unlinked
 or renamed; the kernel releases the lock automatically if the owner exits or
-crashes, and the diagnostic owner record is overwritten or cleared only while
+crashes, and the diagnostic version-2 held/idle record is written only while
 the exclusive lock is held. Platforms without the `flock` helper fail closed.
 During rollout from the previous unlink-on-release lock, all old backup/prune
-writers must be stopped before enabling this version; a live legacy lock record
-also fails closed instead of mixing lock modes. Orphaned hidden temp files are
-removed under the lock after 24 hours, and the health check ignores hidden
-files. Deletion candidates are recomputed and revalidated before any file is
+writers must be stopped before enabling this version; live legacy v1 owners,
+a just-created empty legacy lock file, an unparseable/partial record, or
+cross-host legacy records also fail closed instead of mixing lock modes.
+Orphaned hidden temp files are removed under the lock after 24 hours, and the
+health check ignores hidden files. Deletion candidates are recomputed and revalidated before any file is
 unlinked; the exact plan (names, bytes, and reasons) is logged before deletion.
 Gzip/trailer and non-empty SQL checks are integrity checks, not a substitute for
 a real isolated restore verification.

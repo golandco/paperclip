@@ -28,6 +28,13 @@ function deferred(): { promise: Promise<void>; resolve: () => void } {
   return { promise, resolve };
 }
 
+function expectIdleLockRecord(lockPath: string): void {
+  const parsed = JSON.parse(fs.readFileSync(lockPath, "utf8")) as Record<string, unknown>;
+  expect(parsed.version).toBe(2);
+  expect(parsed.state).toBe("idle");
+  expect(typeof parsed.token).toBe("string");
+}
+
 afterEach(() => {
   while (directories.length > 0) {
     fs.rmSync(directories.pop()!, { recursive: true, force: true });
@@ -375,7 +382,7 @@ describe("database backup prune apply, lock and dry-run", () => {
     await lock.release();
     expect(fs.existsSync(lockPath)).toBe(true);
     expect(fs.statSync(lockPath).ino).toBe(lockStatBefore.ino);
-    expect(fs.readFileSync(lockPath, "utf8")).toBe("");
+    expectIdleLockRecord(lockPath);
 
     const applied = await pruneDatabaseBackups(options);
     expect(applied.prunedCount).toBe(16);
@@ -388,7 +395,7 @@ describe("database backup prune apply, lock and dry-run", () => {
     }
     expect(fs.existsSync(lockPath)).toBe(true);
     expect(fs.statSync(lockPath).ino).toBe(lockStatBefore.ino);
-    expect(fs.readFileSync(lockPath, "utf8")).toBe("");
+    expectIdleLockRecord(lockPath);
     expect(fs.readdirSync(directory).some((name) => name.startsWith(".paperclip-backup-tmp-"))).toBe(false);
   });
 
@@ -410,7 +417,7 @@ describe("database backup prune apply, lock and dry-run", () => {
     await lock.release();
     expect(fs.existsSync(lockPath)).toBe(true);
     expect(fs.statSync(lockPath).ino).toBe(originalInode);
-    expect(fs.readFileSync(lockPath, "utf8")).toBe("");
+    expectIdleLockRecord(lockPath);
   });
 
   it("fails closed when a live legacy O_EXCL owner record is present", async () => {
@@ -432,10 +439,172 @@ describe("database backup prune apply, lock and dry-run", () => {
     });
     expect(fs.statSync(lockPath).ino).toBe(originalInode);
     expect(fs.readFileSync(lockPath, "utf8")).toBe(legacyRecord);
-    // The failed acquisition must also have released its kernel flock.
-    fs.unlinkSync(lockPath);
+    // The failed acquisition must release its kernel flock on the same inode:
+    // replace only the diagnostic record with a dead one (same inode) and
+    // reacquire without unlinking/replacing the pathname.
+    fs.writeFileSync(lockPath, JSON.stringify({
+      version: 1,
+      pid: 2147483647,
+      hostname: os.hostname(),
+      token: "dead-owner",
+      startedAt: "2026-12-24T00:00:00.000Z",
+    }));
+    expect(fs.statSync(lockPath).ino).toBe(originalInode);
     const lock = await acquireDatabaseBackupLock(directory);
+    expect(fs.statSync(lockPath).ino).toBe(originalInode);
     await lock.release();
+    expect(fs.statSync(lockPath).ino).toBe(originalInode);
+    expectIdleLockRecord(lockPath);
+  });
+
+  it("fails closed on a fresh empty legacy O_EXCL lock file", async () => {
+    const directory = tempDir();
+    const lockPath = path.join(directory, ".paperclip-backup.lock");
+    fs.writeFileSync(lockPath, "", { mode: 0o600 });
+    const originalInode = fs.statSync(lockPath).ino;
+
+    await expect(acquireDatabaseBackupLock(directory)).rejects.toThrow(/empty.*legacy O_EXCL/);
+    expect(fs.statSync(lockPath).ino).toBe(originalInode);
+    expect(fs.readFileSync(lockPath, "utf8")).toBe("");
+  });
+
+  it("fails closed on an unparseable or partial legacy lock record", async () => {
+    const directory = tempDir();
+    const lockPath = path.join(directory, ".paperclip-backup.lock");
+    const partial = '{"version":1,"pid":';
+    fs.writeFileSync(lockPath, partial, { mode: 0o600 });
+    const originalInode = fs.statSync(lockPath).ino;
+
+    await expect(acquireDatabaseBackupLock(directory)).rejects.toThrow(/unparseable\/partial/);
+    expect(fs.statSync(lockPath).ino).toBe(originalInode);
+    expect(fs.readFileSync(lockPath, "utf8")).toBe(partial);
+  });
+
+  it("fails closed for a cross-host legacy record even when bootId differs", async () => {
+    const directory = tempDir();
+    const lockPath = path.join(directory, ".paperclip-backup.lock");
+    const crossHostRecord = JSON.stringify({
+      version: 1,
+      pid: process.pid,
+      hostname: "other-host.invalid",
+      bootId: "foreign-boot-id",
+      token: "cross-host-live-owner",
+      startedAt: "2026-12-24T00:00:00.000Z",
+    });
+    fs.writeFileSync(lockPath, crossHostRecord, { mode: 0o600 });
+    const originalInode = fs.statSync(lockPath).ino;
+
+    await expect(acquireDatabaseBackupLock(directory)).rejects.toMatchObject({
+      name: "DatabaseBackupLockError",
+      message: expect.stringContaining("live legacy owner"),
+    });
+    expect(fs.statSync(lockPath).ino).toBe(originalInode);
+    expect(fs.readFileSync(lockPath, "utf8")).toBe(crossHostRecord);
+  });
+
+  it("replaces a stale v2 held marker after kernel flock proves it stale", async () => {
+    const directory = tempDir();
+    const lockPath = path.join(directory, ".paperclip-backup.lock");
+    fs.writeFileSync(lockPath, JSON.stringify({
+      version: 2,
+      state: "held",
+      pid: process.pid,
+      hostname: os.hostname(),
+      token: "leftover-held-marker",
+      startedAt: "2026-12-24T00:00:00.000Z",
+    }), { mode: 0o600 });
+    const originalInode = fs.statSync(lockPath).ino;
+
+    const lock = await acquireDatabaseBackupLock(directory);
+    expect(fs.statSync(lockPath).ino).toBe(originalInode);
+    await lock.release();
+    expect(fs.statSync(lockPath).ino).toBe(originalInode);
+    expectIdleLockRecord(lockPath);
+  });
+
+  it("fails closed when the lock path is a symbolic link", async () => {
+    const directory = tempDir();
+    const lockPath = path.join(directory, ".paperclip-backup.lock");
+    const target = path.join(directory, "target.txt");
+    fs.writeFileSync(target, "do-not-touch", { mode: 0o600 });
+    fs.symlinkSync(target, lockPath);
+
+    await expect(acquireDatabaseBackupLock(directory)).rejects.toThrow(/symbolic link/);
+    expect(fs.readFileSync(target, "utf8")).toBe("do-not-touch");
+    expect(fs.lstatSync(lockPath).isSymbolicLink()).toBe(true);
+  });
+
+  it("rejects acquisition if the lock pathname is replaced after open", async () => {
+    const directory = tempDir();
+    const lockPath = path.join(directory, ".paperclip-backup.lock");
+    fs.writeFileSync(lockPath, JSON.stringify({
+      version: 2,
+      state: "idle",
+      pid: 2147483647,
+      hostname: os.hostname(),
+      token: "initial-idle",
+      startedAt: "2026-12-24T00:00:00.000Z",
+    }), { mode: 0o600 });
+    const originalInode = fs.statSync(lockPath).ino;
+    const opened = deferred();
+    const gate = deferred();
+    const contender = acquireDatabaseBackupLock(directory, {
+      onLockFileOpened: async () => {
+        opened.resolve();
+        await gate.promise;
+      },
+    });
+    await opened.promise;
+
+    // Simulate a legacy unlink/replace: move a new inode onto the pathname and
+    // let a fresh winner lock it while the delayed contender still holds old.
+    const replacementPath = path.join(directory, "replacement.lock");
+    fs.writeFileSync(replacementPath, JSON.stringify({
+      version: 2,
+      state: "idle",
+      pid: 2147483647,
+      hostname: os.hostname(),
+      token: "replacement-idle",
+      startedAt: "2026-12-24T00:00:00.000Z",
+    }), { mode: 0o600 });
+    fs.renameSync(replacementPath, lockPath);
+    const replacementInode = fs.statSync(lockPath).ino;
+    expect(replacementInode).not.toBe(originalInode);
+    const winner = await acquireDatabaseBackupLock(directory);
+
+    gate.resolve();
+    await expect(contender).rejects.toThrow(/replaced while acquiring stable lock inode/);
+    expect(fs.statSync(lockPath).ino).toBe(replacementInode);
+    await winner.release();
+    expect(fs.statSync(lockPath).ino).toBe(replacementInode);
+    expectIdleLockRecord(lockPath);
+  });
+
+  it("rejects acquisition if the lock pathname disappears after open", async () => {
+    const directory = tempDir();
+    const lockPath = path.join(directory, ".paperclip-backup.lock");
+    fs.writeFileSync(lockPath, JSON.stringify({
+      version: 2,
+      state: "idle",
+      pid: 2147483647,
+      hostname: os.hostname(),
+      token: "initial-idle",
+      startedAt: "2026-12-24T00:00:00.000Z",
+    }), { mode: 0o600 });
+    const opened = deferred();
+    const gate = deferred();
+    const contender = acquireDatabaseBackupLock(directory, {
+      onLockFileOpened: async () => {
+        opened.resolve();
+        await gate.promise;
+      },
+    });
+    await opened.promise;
+    fs.unlinkSync(lockPath);
+    gate.resolve();
+    await expect(contender).rejects.toThrow(/disappeared while acquiring stable lock inode/);
+    // Failure must not recreate or leave a lock pathname.
+    expect(fs.existsSync(lockPath)).toBe(false);
   });
 
   it("rejects a second contender while a live OS lock is held", async () => {
@@ -449,7 +618,7 @@ describe("database backup prune apply, lock and dry-run", () => {
     await lock.release();
     expect(fs.existsSync(lock.lockPath)).toBe(true);
     expect(fs.statSync(lock.lockPath).ino).toBe(inode);
-    expect(fs.readFileSync(lock.lockPath, "utf8")).toBe("");
+    expectIdleLockRecord(lock.lockPath);
   });
 
   it("elects exactly one winner when two contenders reclaim one stale record", async () => {
@@ -479,7 +648,7 @@ describe("database backup prune apply, lock and dry-run", () => {
     await expect(acquireDatabaseBackupLock(directory)).rejects.toBeInstanceOf(DatabaseBackupLockError);
     await winner.release();
     expect(fs.statSync(lockPath).ino).toBe(originalInode);
-    expect(fs.readFileSync(lockPath, "utf8")).toBe("");
+    expectIdleLockRecord(lockPath);
     expect(fs.readdirSync(directory)).toEqual([".paperclip-backup.lock"]);
   });
 
@@ -496,7 +665,7 @@ describe("database backup prune apply, lock and dry-run", () => {
     expect(fs.statSync(lockPath).ino).toBe(inode);
     await second.release();
     expect(fs.statSync(lockPath).ino).toBe(inode);
-    expect(fs.readFileSync(lockPath, "utf8")).toBe("");
+    expectIdleLockRecord(lockPath);
   });
 
   it("delayed-open split-brain regression: a contender waiting on the old inode cannot join a new winner", async () => {
@@ -528,7 +697,7 @@ describe("database backup prune apply, lock and dry-run", () => {
     await expect(acquireDatabaseBackupLock(directory)).rejects.toBeInstanceOf(DatabaseBackupLockError);
     await winnerC.release();
     expect(fs.statSync(lockPath).ino).toBe(originalInode);
-    expect(fs.readFileSync(lockPath, "utf8")).toBe("");
+    expectIdleLockRecord(lockPath);
   });
 
   it("three delayed contenders elect exactly one winner on the same stable inode", async () => {
@@ -576,7 +745,7 @@ describe("database backup prune apply, lock and dry-run", () => {
     await expect(acquireDatabaseBackupLock(directory)).rejects.toBeInstanceOf(DatabaseBackupLockError);
     await winnerB.release();
     expect(fs.statSync(lockPath).ino).toBe(originalInode);
-    expect(fs.readFileSync(lockPath, "utf8")).toBe("");
+    expectIdleLockRecord(lockPath);
   });
 
   it("keeps PAPERCLIP_DB_BACKUP_PINNED_FILES when the CLI passes an empty pin array", async () => {
