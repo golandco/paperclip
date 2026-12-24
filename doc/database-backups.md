@@ -39,17 +39,26 @@ emits a warning.
 Each backup is written to a hidden temporary file, fsynced, gzip-verified, and
 atomically renamed to its final `.sql.gz` name. A cross-process lock
 (`.paperclip-backup.lock`) serializes backup and prune runs and is released on
-success or failure. Deletion candidates are recomputed and revalidated before
-any file is unlinked; the exact plan (names, bytes, and reasons) is logged
-before deletion.
+success or failure; stale lock recovery is identity-checked by inode/token, and
+orphaned hidden temp files are removed under the lock after 24 hours. The
+health check ignores hidden files. Deletion candidates are recomputed and
+revalidated before any file is unlinked; the exact plan (names, bytes, and
+reasons) is logged before deletion.
 
 Inspect the exact plan without changing files:
 
 ```sh
-pnpm paperclipai db:backup --prune-preview --json
+# Preview matching the default server policy (daily 7, hourly 24h, UTC):
+pnpm paperclipai db:backup --prune-preview --retention-days 7 \
+  --hourly-hours 24 --time-zone UTC --json
 pnpm paperclipai db:backup --prune-preview --retention-days 7 \
   --hourly-hours 24 --time-zone UTC --pin paperclip-20261224-132623.sql.gz
 ```
+
+`--prune-preview` defaults to the server's daily 7 / hourly 24h / UTC policy
+when flags are omitted, but it cannot read the board's customized
+`backupRetention` setting; pass the exact `--retention-days`, `--hourly-hours`,
+and `--time-zone` values to match a customized board policy.
 
 Create a backup while only reporting retention candidates:
 
