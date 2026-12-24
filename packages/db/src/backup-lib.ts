@@ -3,7 +3,7 @@ import { link, lstat, mkdir, open, readFile, readdir, rename, rm, stat, unlink }
 import { hostname } from "node:os";
 import { basename, dirname, resolve } from "node:path";
 import { createInterface } from "node:readline";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { open as openFile } from "node:fs/promises";
 import { pipeline } from "node:stream/promises";
 import { createGunzip, createGzip } from "node:zlib";
@@ -340,14 +340,6 @@ function parseBackupLockRecord(raw: string): BackupLockRecord | null {
   }
 }
 
-type ObservedBackupLock = {
-  record: BackupLockRecord | null;
-  raw: string | null;
-  dev: number;
-  ino: number;
-  mtimeMs: number;
-};
-
 let cachedLinuxBootId: string | null | undefined;
 
 async function readLinuxBootId(): Promise<string | null> {
@@ -376,139 +368,200 @@ async function readLinuxProcessStartTime(pid: number): Promise<string | null> {
   }
 }
 
-async function observeBackupLock(lockPath: string): Promise<ObservedBackupLock | null> {
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    let before;
-    try {
-      before = await lstat(lockPath);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
-      throw error;
-    }
-    if (before.isSymbolicLink() || !before.isFile()) {
-      return { record: null, raw: null, dev: before.dev, ino: before.ino, mtimeMs: before.mtimeMs };
-    }
-    let raw: string;
-    try {
-      raw = await readFile(lockPath, "utf8");
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
-      throw error;
-    }
-    let after;
-    try {
-      after = await lstat(lockPath);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
-      throw error;
-    }
-    if (before.dev === after.dev && before.ino === after.ino) {
-      return {
-        record: parseBackupLockRecord(raw),
-        raw,
-        dev: before.dev,
-        ino: before.ino,
-        mtimeMs: before.mtimeMs,
-      };
-    }
-  }
-  return null;
-}
-
-async function isBackupLockStale(
-  observed: ObservedBackupLock,
-  now: Date,
-  staleMs: number,
-): Promise<boolean> {
-  const record = observed.record;
-  const startedAtMs = record?.startedAt ? Date.parse(record.startedAt) : Number.NaN;
-  const startedAgeMs = Number.isFinite(startedAtMs) ? now.getTime() - startedAtMs : null;
-  const mtimeAgeMs = now.getTime() - observed.mtimeMs;
-  const agedOut = (startedAgeMs !== null && startedAgeMs > staleMs) || mtimeAgeMs > staleMs;
-
-  if (record && record.hostname === hostname() && Number.isInteger(record.pid) && record.pid > 0) {
-    if (record.bootId) {
-      const currentBoot = await readLinuxBootId();
-      if (currentBoot && currentBoot !== record.bootId) return true;
-      if (currentBoot && currentBoot === record.bootId && record.processStartTime) {
-        const actualStart = await readLinuxProcessStartTime(record.pid);
-        if (actualStart !== null) return actualStart !== record.processStartTime;
-      }
-    }
-    try {
-      process.kill(record.pid, 0);
-      // A live PID alone cannot prove it still belongs to this lock (legacy
-      // records or recycled PIDs). Never wedge forever: age out after staleMs.
-      return agedOut;
-    } catch (error) {
-      return (error as NodeJS.ErrnoException).code === "ESRCH" ? true : agedOut;
-    }
-  }
-  return agedOut;
-}
-
 const BACKUP_LOCK_FILENAME = ".paperclip-backup.lock";
-const BACKUP_LOCK_STALE_MS = 24 * 60 * 60 * 1000;
+const BACKUP_FLOCK_EXIT_LOCKED = 73;
 const BACKUP_TEMP_FILE_PREFIX = ".paperclip-backup-tmp-";
-const BACKUP_TEMP_STALE_MS = BACKUP_LOCK_STALE_MS;
+const BACKUP_TEMP_STALE_MS = 24 * 60 * 60 * 1000;
 
-async function removeObservedStaleLock(
+let cachedHasFlockCommand: boolean | undefined;
+
+function hasFlockCommand(): boolean {
+  if (process.platform === "win32") return false;
+  if (cachedHasFlockCommand !== undefined) return cachedHasFlockCommand;
+  try {
+    cachedHasFlockCommand = spawnSync("flock", ["--version"], { stdio: "ignore" }).status === 0;
+  } catch {
+    cachedHasFlockCommand = false;
+  }
+  return cachedHasFlockCommand;
+}
+
+function lockOwnerLabel(record: BackupLockRecord | null): string {
+  return record
+    ? ` (pid ${record.pid} on ${record.hostname}, started ${record.startedAt})`
+    : "";
+}
+
+async function ensureBackupLockFile(lockPath: string): Promise<void> {
+  const handle = await open(
+    lockPath,
+    constants.O_CREAT | constants.O_RDWR | constants.O_NOFOLLOW,
+    0o600,
+  );
+  await handle.close();
+}
+
+async function writeBackupLockRecord(lockPath: string, record: BackupLockRecord): Promise<void> {
+  const handle = await open(lockPath, constants.O_WRONLY | constants.O_TRUNC | constants.O_NOFOLLOW);
+  try {
+    await handle.writeFile(JSON.stringify(record), "utf8");
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+}
+
+type FlockHelperResult =
+  | { kind: "acquired"; release: () => Promise<void> }
+  | { kind: "locked" }
+  | { kind: "unavailable" };
+
+/**
+ * Hold an OS advisory lock using the util-linux `flock` helper. The child owns
+ * the kernel lock and blocks on stdin until release; if this process dies, its
+ * pipe closes and the lock is released automatically. No stale-lock pathname
+ * reclamation or unlink race exists.
+ */
+async function acquireFlockHelper(lockPath: string): Promise<FlockHelperResult> {
+  return await new Promise((resolve, reject) => {
+    let settled = false;
+    let stdout = "";
+    let stderr = "";
+    const child = spawn(
+      "flock",
+      ["-n", "-E", String(BACKUP_FLOCK_EXIT_LOCKED), lockPath, "sh", "-c", "printf 'LOCKED\\n'; exec cat"],
+      { stdio: ["pipe", "pipe", "pipe"] },
+    );
+    const resolveOnce = (value: FlockHelperResult) => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
+    const rejectOnce = (error: unknown) => {
+      if (settled) return;
+      settled = true;
+      reject(error);
+    };
+    const releaseChild = async () => {
+      if (child.exitCode !== null || child.signalCode !== null) return;
+      const exited = new Promise<void>((done) => {
+        child.once("exit", () => done());
+      });
+      try {
+        child.stdin?.end();
+      } catch {
+        // Closing stdin is best-effort; the timeout below kills a stuck helper.
+      }
+      const timeout = new Promise<void>((done) => {
+        const timer = setTimeout(() => {
+          try {
+            child.kill("SIGTERM");
+          } catch {
+            // The helper may already have exited.
+          }
+          done();
+        }, 2000);
+        timer.unref();
+      });
+      await Promise.race([exited, timeout]);
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+    };
+
+    child.stdout?.on("data", (chunk) => {
+      stdout += chunk.toString();
+      if (!stdout.includes("LOCKED\n") || settled) return;
+      settled = true;
+      child.removeAllListeners("error");
+      child.on("error", () => {});
+      resolve({
+        kind: "acquired",
+        release: async () => {
+          // Unlink the pathname while we still hold the kernel lock, so a
+          // concurrent contender can never have its fresh lock deleted.
+          if (child.exitCode === null && child.signalCode === null) {
+            await unlink(lockPath).catch((error: NodeJS.ErrnoException) => {
+              if (error.code !== "ENOENT") throw error;
+            });
+          }
+          await releaseChild();
+        },
+      });
+    });
+    child.stderr?.on("data", (chunk) => {
+      stderr += chunk.toString();
+    });
+    child.on("error", (error) => {
+      if (settled) return;
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        resolveOnce({ kind: "unavailable" });
+      } else {
+        rejectOnce(error);
+      }
+    });
+    child.on("exit", (code) => {
+      if (settled) return;
+      if (code === BACKUP_FLOCK_EXIT_LOCKED) {
+        resolveOnce({ kind: "locked" });
+      } else {
+        rejectOnce(new Error(
+          `flock helper exited with code ${String(code)}${stderr.trim() ? `: ${stderr.trim()}` : ""}`,
+        ));
+      }
+    });
+  });
+}
+
+async function acquirePortableExclusiveLock(
   lockPath: string,
-  observed: ObservedBackupLock,
-): Promise<"removed" | "changed" | "gone"> {
-  // Never unlink the shared lock path blindly: move the exact observed file
-  // aside first, verify its inode/token, and only then delete it.
-  const quarantinePath = `${lockPath}.stale-${process.pid}-${randomUUID()}`;
+  directory: string,
+  token: string,
+  record: BackupLockRecord,
+): Promise<BackupLockHandle> {
+  let handle;
   try {
-    await rename(lockPath, quarantinePath);
+    handle = await open(
+      lockPath,
+      constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+      0o600,
+    );
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return "gone";
-    throw error;
-  }
-  let info;
-  try {
-    info = await lstat(quarantinePath);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return "gone";
-    throw error;
-  }
-  let raw: string;
-  try {
-    raw = await readFile(quarantinePath, "utf8");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return "gone";
-    throw error;
-  }
-  const record = parseBackupLockRecord(raw);
-  const same = !info.isSymbolicLink()
-    && info.isFile()
-    && info.dev === observed.dev
-    && info.ino === observed.ino
-    && (record?.token ?? null) === (observed.record?.token ?? null);
-  if (same) {
-    await unlink(quarantinePath).catch((error: NodeJS.ErrnoException) => {
-      if (error.code !== "ENOENT") throw error;
-    });
-    return "removed";
-  }
-
-  // We raced with a fresh lock acquisition and moved a new lock. Restore it
-  // without overwriting another contender's lock.
-  try {
-    await link(quarantinePath, lockPath);
-    await unlink(quarantinePath).catch((error: NodeJS.ErrnoException) => {
-      if (error.code !== "ENOENT") throw error;
-    });
-    return "changed";
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "EEXIST") {
-      throw new DatabaseBackupLockError(
-        "Database backup lock changed while reclaiming a stale lock; retry",
-        lockPath,
-      );
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    let owner: BackupLockRecord | null = null;
+    try {
+      owner = parseBackupLockRecord(await readFile(lockPath, "utf8"));
+    } catch {
+      // An unreadable lock is reported as held.
     }
+    throw new DatabaseBackupLockError(
+      `Database backup lock is already held${lockOwnerLabel(owner)}; stale lock files on this platform require manual removal after confirming no backup is running`,
+      lockPath,
+    );
+  }
+  try {
+    await handle.writeFile(JSON.stringify(record), "utf8");
+    await handle.sync();
+    await handle.close();
+  } catch (error) {
+    await handle.close().catch(() => {});
+    await unlink(lockPath).catch(() => {});
     throw error;
   }
+  await syncDirectory(directory).catch(() => {});
+  return {
+    lockPath,
+    release: async () => {
+      try {
+        const current = parseBackupLockRecord(await readFile(lockPath, "utf8"));
+        if (current?.token !== token) return;
+        await unlink(lockPath);
+        await syncDirectory(directory).catch(() => {});
+      } catch {
+        // Best-effort release: an absent or unreadable lock cannot be
+        // proven to be ours, and release must not mask the backup result.
+      }
+    },
+  };
 }
 
 async function cleanupStaleBackupTempFiles(backupDir: string, now: Date): Promise<void> {
@@ -530,18 +583,19 @@ async function cleanupStaleBackupTempFiles(backupDir: string, now: Date): Promis
       await unlink(fullPath);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-        // Best-effort cleanup must not fail the backup; a permanently stuck
-        // orphan will be reported by the normal directory inspection.
+        // Best-effort cleanup must not fail the backup.
       }
     }
   }
 }
 
 /**
- * Cross-process backup lock inside the backup directory. A backup holds this
- * lock from before creating temporary files through the prune step. The lock
- * is moved to a unique quarantine name and verified by inode/token before
- * removal, so a concurrent contender can never unlink a newly acquired lock.
+ * Cross-process backup lock inside the backup directory. On Linux the lock is
+ * an OS advisory `flock` held by a helper process, released automatically if
+ * the lock owner crashes; no stale pathname reclamation race exists. A fresh
+ * contender never unlinks a lock it did not prove is stale. On platforms
+ * without `flock`, acquisition fails closed via O_EXCL and requires manual
+ * stale-lock cleanup rather than risking a time-of-check/time-of-use race.
  */
 export async function acquireDatabaseBackupLock(
   backupDir: string,
@@ -562,94 +616,33 @@ export async function acquireDatabaseBackupLock(
     ...(bootId ? { bootId } : {}),
     ...(processStartTime ? { processStartTime } : {}),
   };
-  const payload = JSON.stringify(record);
-  const staleMs = options.staleMs ?? BACKUP_LOCK_STALE_MS;
-  let staleRemovalAttempted = false;
 
-  for (let attempt = 0; attempt < 4; attempt += 1) {
-    let handle: Awaited<ReturnType<typeof open>>;
-    try {
-      handle = await open(
-        lockPath,
-        constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
-        0o600,
-      );
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      const now = options.now ?? new Date();
-      const observed = await observeBackupLock(lockPath);
-      if (!observed) continue;
-      if (!staleRemovalAttempted && await isBackupLockStale(observed, now, staleMs)) {
-        staleRemovalAttempted = true;
-        await removeObservedStaleLock(lockPath, observed);
-        continue;
-      }
-      const owner = observed.record;
-      const ownerLabel = owner
-        ? ` (pid ${owner.pid} on ${owner.hostname}, started ${owner.startedAt})`
-        : "";
-      throw new DatabaseBackupLockError(`Database backup lock is already held${ownerLabel}`, lockPath);
-    }
-
-    let created: { dev: number; ino: number; isFile(): boolean; isSymbolicLink(): boolean } | null = null;
-    try {
-      created = await handle.stat();
-      await handle.writeFile(payload, "utf8");
-      await handle.sync();
-      await handle.close();
-    } catch (error) {
-      await handle.close().catch(() => {});
-      if (created && created.isFile() && !created.isSymbolicLink()) {
-        try {
-          const current = await lstat(lockPath);
-          if (current.dev === created.dev && current.ino === created.ino) {
-            await unlink(lockPath);
-          }
-        } catch {
-          // Preserve the original lock-initialization failure.
-        }
-      }
-      throw error;
-    }
-
-    await syncDirectory(directory).catch(() => {});
-    return {
-      lockPath,
-      release: async () => {
-        try {
-          const observed = await observeBackupLock(lockPath);
-          if (!observed || observed.record?.token !== token) return;
-          const quarantinePath = `${lockPath}.release-${process.pid}-${randomUUID()}`;
-          try {
-            await rename(lockPath, quarantinePath);
-          } catch (error) {
-            if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
-            throw error;
-          }
-          const info = await lstat(quarantinePath);
-          const current = parseBackupLockRecord(await readFile(quarantinePath, "utf8"));
-          if (info.dev === observed.dev && info.ino === observed.ino && current?.token === token) {
-            await unlink(quarantinePath).catch((error: NodeJS.ErrnoException) => {
-              if (error.code !== "ENOENT") throw error;
-            });
-          } else {
-            try {
-              await link(quarantinePath, lockPath);
-              await unlink(quarantinePath).catch(() => {});
-            } catch {
-              // Best-effort restore; an absent or unreadable lock cannot be
-              // proven to be ours, and release must not mask the backup result.
-            }
-          }
-          await syncDirectory(directory).catch(() => {});
-        } catch {
-          // Best-effort release: an absent or unreadable lock cannot be
-          // proven to be ours, and release must not mask the backup result.
-        }
-      },
-    };
+  if (!hasFlockCommand()) {
+    return acquirePortableExclusiveLock(lockPath, directory, token, record);
   }
-  throw new DatabaseBackupLockError("Could not acquire database backup lock", lockPath);
+  await ensureBackupLockFile(lockPath);
+  const flock = await acquireFlockHelper(lockPath);
+  if (flock.kind === "unavailable") {
+    throw new Error("flock helper became unavailable after preflight check");
+  }
+  if (flock.kind === "locked") {
+    let owner: BackupLockRecord | null = null;
+    try {
+      owner = parseBackupLockRecord(await readFile(lockPath, "utf8"));
+    } catch {
+      // An unreadable lock is reported as held.
+    }
+    throw new DatabaseBackupLockError(`Database backup lock is already held${lockOwnerLabel(owner)}`, lockPath);
+  }
+
+  try {
+    await writeBackupLockRecord(lockPath, record);
+    await syncDirectory(directory).catch(() => {});
+  } catch (error) {
+    await flock.release().catch(() => {});
+    throw error;
+  }
+  return { lockPath, release: flock.release };
 }
 
 /**
@@ -867,6 +860,7 @@ export async function planDatabaseBackupPrune(
   for (const pinnedName of pinnedNames) {
     if (!entries.some((entry) => entry.name === pinnedName)) {
       warnings.push(`pinned_backup_not_found:${pinnedName}`);
+      blockedReason ??= "pinned_backup_not_found";
     }
   }
   const verifiedPath = options.verifiedBackupFile ? resolve(options.verifiedBackupFile) : null;
@@ -897,9 +891,13 @@ export async function planDatabaseBackupPrune(
         );
       }
     }
-    if (!pinnedLatest) {
+    if (sawUnhealthyNewer) {
+      // Any newer archive that failed verification blocks pruning, even if
+      // an intermediate newer archive is healthy.
+      pinnedLatest ??= entries[verifiedIndex]!;
+      blockedReason = "newest_backup_failed_verification";
+    } else if (!pinnedLatest) {
       pinnedLatest = entries[verifiedIndex]!;
-      if (sawUnhealthyNewer) blockedReason = "newest_backup_failed_verification";
     }
   }
 

@@ -31,19 +31,22 @@ time zone (UTC by default):
 Everything else is a deletion candidate. The newest archive that passes gzip
 and non-empty SQL verification is always pinned, even if it falls outside the
 window. If a newer archive fails verification, pruning is blocked and no older
-copy is deleted. The optional pinned rollback list is retained independently of
-the buckets; each existing pinned archive is also verified before deletion, and
-a failed pinned verification blocks pruning. A pinned name that is not present
-emits a warning.
+copy is deleted. The pinned rollback list is retained independently of the
+buckets; each existing pinned archive is also verified before deletion, and a
+failed pinned verification blocks pruning. A pinned name that is not present
+also blocks pruning (`pinned_backup_not_found`) rather than being silently
+ignored.
 
 Each backup is written to a hidden temporary file, fsynced, gzip-verified, and
-atomically renamed to its final `.sql.gz` name. A cross-process lock
-(`.paperclip-backup.lock`) serializes backup and prune runs and is released on
-success or failure; stale lock recovery is identity-checked by inode/token, and
-orphaned hidden temp files are removed under the lock after 24 hours. The
+atomically renamed to its final `.sql.gz` name. A cross-process OS advisory
+lock (Linux `flock` held by a helper child; fail-closed `O_EXCL` fallback on
+platforms without `flock`) serializes backup and prune runs and is released
+automatically if the owner crashes; no stale pathname is unlinked blindly.
+Orphaned hidden temp files are removed under the lock after 24 hours, and the
 health check ignores hidden files. Deletion candidates are recomputed and
 revalidated before any file is unlinked; the exact plan (names, bytes, and
-reasons) is logged before deletion.
+reasons) is logged before deletion. Gzip/trailer and non-empty SQL checks are
+integrity checks, not a substitute for a real isolated restore verification.
 
 Inspect the exact plan without changing files:
 
@@ -58,7 +61,9 @@ pnpm paperclipai db:backup --prune-preview --retention-days 7 \
 `--prune-preview` defaults to the server's daily 7 / hourly 24h / UTC policy
 when flags are omitted, but it cannot read the board's customized
 `backupRetention` setting; pass the exact `--retention-days`, `--hourly-hours`,
-and `--time-zone` values to match a customized board policy.
+and `--time-zone` values to match a customized board policy. The preview exits
+non-zero when the plan is blocked (for example a missing required rollback pin
+or failed newest-archive verification) so a rollout preflight cannot pass.
 
 Create a backup while only reporting retention candidates:
 

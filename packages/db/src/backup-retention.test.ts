@@ -314,7 +314,7 @@ describe("database backup retention planning", () => {
     expect(fs.existsSync(pinned)).toBe(true);
   });
 
-  it("warns when an explicit rollback pin is missing", async () => {
+  it("blocks pruning when an explicit rollback pin is missing", async () => {
     const directory = tempDir();
     writeBackup(directory, "20260119-100000", "2026-01-19T10:00:00Z");
 
@@ -327,7 +327,8 @@ describe("database backup retention planning", () => {
       dryRun: true,
     });
 
-    expect(plan.blockedReason).toBeNull();
+    expect(plan.blockedReason).toBe("pinned_backup_not_found");
+    expect(plan.deleteCount).toBe(0);
     expect(plan.warnings).toContain("pinned_backup_not_found:paperclip-20260101-000000.sql.gz");
   });
 });
@@ -413,22 +414,15 @@ describe("database backup prune apply, lock and dry-run", () => {
     expect(fs.existsSync(lockPath)).toBe(false);
   });
 
-  it("keeps a fresh lock owned by a live PID", async () => {
+  it("rejects a second contender while a live OS lock is held", async () => {
     const directory = tempDir();
-    const lockPath = path.join(directory, ".paperclip-backup.lock");
-    const started = new Date("2026-12-24T11:00:00.000Z");
-    fs.writeFileSync(lockPath, JSON.stringify({
-      version: 1,
-      pid: process.pid,
-      hostname: os.hostname(),
-      token: "fresh-live",
-      startedAt: started.toISOString(),
-    }), { mode: 0o600 });
-    fs.utimesSync(lockPath, started, started);
+    const lock = await acquireDatabaseBackupLock(directory);
 
-    await expect(acquireDatabaseBackupLock(directory, {
-      now: new Date("2026-12-24T12:00:00.000Z"),
-    })).rejects.toBeInstanceOf(DatabaseBackupLockError);
+    await expect(acquireDatabaseBackupLock(directory)).rejects.toBeInstanceOf(DatabaseBackupLockError);
+    expect(fs.existsSync(lock.lockPath)).toBe(true);
+
+    await lock.release();
+    expect(fs.existsSync(lock.lockPath)).toBe(false);
   });
 
   it("elects exactly one winner when two contenders reclaim one stale lock", async () => {
@@ -453,26 +447,25 @@ describe("database backup prune apply, lock and dry-run", () => {
     expect(winners).toHaveLength(1);
     expect(losers).toHaveLength(1);
     expect(losers[0]!.reason).toBeInstanceOf(DatabaseBackupLockError);
-    await (winners[0] as PromiseFulfilledResult<Awaited<ReturnType<typeof acquireDatabaseBackupLock>>>).value.release();
+    const winner = (winners[0] as PromiseFulfilledResult<Awaited<ReturnType<typeof acquireDatabaseBackupLock>>>).value;
+    // The loser must not have removed or replaced the winner's lock.
+    expect(fs.existsSync(lockPath)).toBe(true);
+    await expect(acquireDatabaseBackupLock(directory)).rejects.toBeInstanceOf(DatabaseBackupLockError);
+    await winner.release();
     expect(fs.existsSync(lockPath)).toBe(false);
     expect(fs.readdirSync(directory)).toEqual([]);
   });
 
-  it("does not remove a lock replaced by another token during release", async () => {
+  it("allows a new acquisition after release and leaves no lock file", async () => {
     const directory = tempDir();
     const lockPath = path.join(directory, ".paperclip-backup.lock");
-    const lock = await acquireDatabaseBackupLock(directory);
-    fs.writeFileSync(lockPath, JSON.stringify({
-      version: 1,
-      pid: process.pid,
-      hostname: os.hostname(),
-      token: "replacement-lock",
-      startedAt: "2026-12-24T12:00:00.000Z",
-    }), { mode: 0o600 });
+    const first = await acquireDatabaseBackupLock(directory);
+    await first.release();
+    expect(fs.existsSync(lockPath)).toBe(false);
 
-    await lock.release();
-    expect(fs.existsSync(lockPath)).toBe(true);
-    expect(JSON.parse(fs.readFileSync(lockPath, "utf8")).token).toBe("replacement-lock");
+    const second = await acquireDatabaseBackupLock(directory);
+    await second.release();
+    expect(fs.existsSync(lockPath)).toBe(false);
   });
 
   it("keeps PAPERCLIP_DB_BACKUP_PINNED_FILES when the CLI passes an empty pin array", async () => {
@@ -518,6 +511,28 @@ describe("database backup prune apply, lock and dry-run", () => {
 
     expect(plan.blockedReason).toBe("newest_backup_failed_verification");
     expect(plan.pinnedLatestHealthy).toBe(healthyOld.name);
+    expect(plan.deleteCount).toBe(0);
+  });
+
+  it("blocks pruning when corrupt-new, healthy-newer, then verified file all exist", async () => {
+    const directory = tempDir();
+    const corrupt = path.join(directory, "paperclip-20261224-120000.sql.gz");
+    fs.writeFileSync(corrupt, "this is not gzip");
+    fs.utimesSync(corrupt, new Date("2026-12-24T12:00:00.000Z"), new Date("2026-12-24T12:00:00.000Z"));
+    writeBackup(directory, "20261224-110000", "2026-12-24T11:00:00.000Z");
+    const verified = writeBackup(directory, "20261224-100000", "2026-12-24T10:00:00.000Z");
+    writeBackup(directory, "20261220-100000", "2026-12-20T10:00:00.000Z");
+
+    const plan = await planDatabaseBackupPrune({
+      backupDir: directory,
+      retention: compactGrid,
+      hourlyRetentionHours: 24,
+      now: new Date("2026-12-24T13:00:00.000Z"),
+      verifiedBackupFile: verified.path,
+      dryRun: true,
+    });
+
+    expect(plan.blockedReason).toBe("newest_backup_failed_verification");
     expect(plan.deleteCount).toBe(0);
   });
 

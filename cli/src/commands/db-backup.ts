@@ -123,6 +123,9 @@ export async function dbBackupCommand(opts: DbBackupOptions): Promise<void> {
     } else {
       printPrunePlan(plan);
     }
+    if (plan.blockedReason) {
+      throw new Error(`Prune preview blocked: ${plan.blockedReason}`);
+    }
     p.outro(pc.green("Prune preview completed; no files changed."));
     return;
   }
