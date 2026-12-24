@@ -970,16 +970,20 @@ export function createHeartbeatScheduling(
     }
   }
 
-  function noActiveNativeMonitorRun() {
-    return sql`not exists (select 1 from ${heartbeatRuns} monitor_run
-      where monitor_run.company_id = ${issues.companyId}
-        and monitor_run.native_issue_id = ${issues.id}
-        and monitor_run.runtime_mode = 'native'
-        and (monitor_run.status in ('queued', 'running', 'scheduled_retry')
-          or exists (select 1 from ${nativeRunFinalizations} monitor_finalization
-            where monitor_finalization.company_id = monitor_run.company_id
-              and monitor_finalization.run_id = monitor_run.id
-              and monitor_finalization.phase not in ('committed', 'terminal_failure'))))`;
+  function noActiveIssueRun() {
+    // A due monitor must stay scheduled (not be consumed) while any run for
+    // this issue is still executing — legacy adapter runs included. GOL-167
+    // 03:45 UTC lost the next monitor because the running legacy monitor run
+    // was invisible to the former native-only guard. Keep the schedule due;
+    // the next tick after the run settles triggers it exactly once.
+    return sql`not exists (select 1 from ${heartbeatRuns} active_run
+      where active_run.company_id = ${issues.companyId}
+        and (active_run.native_issue_id = ${issues.id} or active_run.issue_id = ${issues.id})
+        and (active_run.status in ('queued', 'running', 'scheduled_retry')
+          or exists (select 1 from ${nativeRunFinalizations} run_finalization
+            where run_finalization.company_id = active_run.company_id
+              and run_finalization.run_id = active_run.id
+              and run_finalization.phase not in ('committed', 'terminal_failure'))))`;
   }
 
   async function triggerIssueMonitor(
@@ -1045,7 +1049,7 @@ export function createHeartbeatScheduling(
         .where(
           and(
             eq(issues.id, issueId),
-            noActiveNativeMonitorRun(),
+            noActiveIssueRun(),
             sql`${issues.monitorNextCheckAt} is not null`,
             isNull(issues.assigneeUserId),
             sql`${issues.assigneeAgentId} is not null`,
@@ -1087,7 +1091,7 @@ export function createHeartbeatScheduling(
       .where(
         and(
           eq(companies.status, "active"),
-          noActiveNativeMonitorRun(),
+          noActiveIssueRun(),
           sql`${issues.monitorNextCheckAt} is not null`,
           lte(issues.monitorNextCheckAt, now),
           eligibleDeferredMonitorCondition(now),
@@ -1119,7 +1123,7 @@ export function createHeartbeatScheduling(
           .where(
             and(
               eq(issues.id, due.id),
-              noActiveNativeMonitorRun(),
+              noActiveIssueRun(),
               sql`${issues.monitorNextCheckAt} is not null`,
               lte(issues.monitorNextCheckAt, now),
               eligibleDeferredMonitorCondition(now),
@@ -1177,7 +1181,7 @@ export function createHeartbeatScheduling(
     if ((await getSchedulingSuppression(true)).suppressed) return null;
     const [row] = await db.select({ at: nextIssueMonitorAtSelectSql() })
       .from(issues).innerJoin(companies, eq(companies.id, issues.companyId))
-      .where(and(eq(companies.status, "active"), noActiveNativeMonitorRun(),
+      .where(and(eq(companies.status, "active"), noActiveIssueRun(),
         sql`${issues.monitorNextCheckAt} is not null`, nextIssueMonitorWhereCondition(),
         isNull(issues.assigneeUserId),
         sql`${issues.assigneeAgentId} is not null`, inArray(issues.status, ["in_progress", "in_review"])));

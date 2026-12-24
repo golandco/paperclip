@@ -26,6 +26,7 @@ import { authorizationService } from "../../services/authorization.js";
 import { canConfigureAgentConnection } from "../agent-lifecycle/index.js";
 import { issueService } from "../../services/issues.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "../../services/native-runtime/native-review-participant.js";
+import { dotAssignmentDeadlines } from "./dot-acceptance.js";
 
 const hash = (text: string) => createHash("sha256").update(text).digest("hex");
 const fail = (message: string) => new McpOAuthError("access_denied", message, 409);
@@ -251,7 +252,7 @@ function createBroker(db: Db) {
       const [active] = await db.select({ id: assignments.id }).from(assignments).where(and(eq(assignments.bindingId, bindingId), inArray(assignments.status, ["offered", "accepted"])));
       if (active) throw fail("This external agent already has an active assignment. Reconcile it before assigning another task.");
       return { companyId, agentId, bindingId, bindingGeneration: state.generation,
-        acceptByUnixMs: Date.now() + 10 * 60_000, expiresAtUnixMs: Date.now() + 2 * 60 * 60_000 };
+        ...dotAssignmentDeadlines(Date.now()) };
     },
     async authorizeFileSession(principal: McpPrincipal, assignmentId: string, taskId: string, write: boolean) {
       const inspect = async (queryDb: Db) => {
