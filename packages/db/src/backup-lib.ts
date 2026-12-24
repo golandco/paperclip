@@ -1,5 +1,5 @@
 import { constants, createReadStream, createWriteStream, existsSync, unlinkSync } from "node:fs";
-import { lstat, mkdir, open, readFile, readdir, rename, rm, stat, unlink } from "node:fs/promises";
+import { link, lstat, mkdir, open, readFile, readdir, rename, rm, stat, unlink } from "node:fs/promises";
 import { hostname } from "node:os";
 import { basename, dirname, resolve } from "node:path";
 import { createInterface } from "node:readline";
@@ -127,6 +127,9 @@ type BackupLockRecord = {
   hostname: string;
   token: string;
   startedAt: string;
+  /** Linux boot id and /proc start ticks used to detect PID reuse. */
+  bootId?: string;
+  processStartTime?: string;
 };
 
 export type BackupLockHandle = {
@@ -252,9 +255,11 @@ function resolveRetentionTimeZone(timeZone?: string): string {
 
 function resolvePinnedBackupNames(values?: string[]): Set<string> {
   const envValues = process.env.PAPERCLIP_DB_BACKUP_PINNED_FILES?.split(",") ?? [];
-  const source = values ?? envValues;
+  // Environment defaults and explicit options are additive: an empty option
+  // array (as passed by the CLI when no --pin flag is used) must not discard
+  // the documented environment pin list.
   return new Set(
-    source
+    [...envValues, ...(values ?? [])]
       .map((value) => basename(value.trim()))
       .filter((value) => value.length > 0),
   );
@@ -324,6 +329,8 @@ function parseBackupLockRecord(raw: string): BackupLockRecord | null {
       || typeof parsed.hostname !== "string"
       || typeof parsed.token !== "string"
       || typeof parsed.startedAt !== "string"
+      || (parsed.bootId !== undefined && typeof parsed.bootId !== "string")
+      || (parsed.processStartTime !== undefined && typeof parsed.processStartTime !== "string")
     ) {
       return null;
     }
@@ -333,40 +340,208 @@ function parseBackupLockRecord(raw: string): BackupLockRecord | null {
   }
 }
 
-async function isBackupLockStale(lockPath: string, now: Date, staleMs: number): Promise<boolean> {
-  let record: BackupLockRecord | null = null;
+type ObservedBackupLock = {
+  record: BackupLockRecord | null;
+  raw: string | null;
+  dev: number;
+  ino: number;
+  mtimeMs: number;
+};
+
+let cachedLinuxBootId: string | null | undefined;
+
+async function readLinuxBootId(): Promise<string | null> {
+  if (process.platform !== "linux") return null;
+  if (cachedLinuxBootId !== undefined) return cachedLinuxBootId;
   try {
-    record = parseBackupLockRecord(await readFile(lockPath, "utf8"));
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
+    cachedLinuxBootId = (await readFile("/proc/sys/kernel/random/boot_id", "utf8")).trim() || null;
+  } catch {
+    cachedLinuxBootId = null;
   }
+  return cachedLinuxBootId;
+}
+
+async function readLinuxProcessStartTime(pid: number): Promise<string | null> {
+  if (process.platform !== "linux" || !Number.isInteger(pid) || pid <= 0) return null;
+  try {
+    const raw = await readFile(`/proc/${pid}/stat`, "utf8");
+    const close = raw.lastIndexOf(")");
+    if (close < 0) return null;
+    const fields = raw.slice(close + 1).trim().split(/\s+/);
+    // /proc/<pid>/stat after "(comm)": fields[0] is state (field 3);
+    // starttime is field 22, therefore index 19.
+    return fields[19] ?? null;
+  } catch {
+    return null;
+  }
+}
+
+async function observeBackupLock(lockPath: string): Promise<ObservedBackupLock | null> {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    let before;
+    try {
+      before = await lstat(lockPath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw error;
+    }
+    if (before.isSymbolicLink() || !before.isFile()) {
+      return { record: null, raw: null, dev: before.dev, ino: before.ino, mtimeMs: before.mtimeMs };
+    }
+    let raw: string;
+    try {
+      raw = await readFile(lockPath, "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw error;
+    }
+    let after;
+    try {
+      after = await lstat(lockPath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw error;
+    }
+    if (before.dev === after.dev && before.ino === after.ino) {
+      return {
+        record: parseBackupLockRecord(raw),
+        raw,
+        dev: before.dev,
+        ino: before.ino,
+        mtimeMs: before.mtimeMs,
+      };
+    }
+  }
+  return null;
+}
+
+async function isBackupLockStale(
+  observed: ObservedBackupLock,
+  now: Date,
+  staleMs: number,
+): Promise<boolean> {
+  const record = observed.record;
+  const startedAtMs = record?.startedAt ? Date.parse(record.startedAt) : Number.NaN;
+  const startedAgeMs = Number.isFinite(startedAtMs) ? now.getTime() - startedAtMs : null;
+  const mtimeAgeMs = now.getTime() - observed.mtimeMs;
+  const agedOut = (startedAgeMs !== null && startedAgeMs > staleMs) || mtimeAgeMs > staleMs;
+
   if (record && record.hostname === hostname() && Number.isInteger(record.pid) && record.pid > 0) {
+    if (record.bootId) {
+      const currentBoot = await readLinuxBootId();
+      if (currentBoot && currentBoot !== record.bootId) return true;
+      if (currentBoot && currentBoot === record.bootId && record.processStartTime) {
+        const actualStart = await readLinuxProcessStartTime(record.pid);
+        if (actualStart !== null) return actualStart !== record.processStartTime;
+      }
+    }
     try {
       process.kill(record.pid, 0);
-      return false;
+      // A live PID alone cannot prove it still belongs to this lock (legacy
+      // records or recycled PIDs). Never wedge forever: age out after staleMs.
+      return agedOut;
     } catch (error) {
-      return (error as NodeJS.ErrnoException).code === "ESRCH";
+      return (error as NodeJS.ErrnoException).code === "ESRCH" ? true : agedOut;
     }
   }
-  try {
-    const info = await stat(lockPath);
-    if (record?.startedAt) {
-      const startedAt = Date.parse(record.startedAt);
-      if (Number.isFinite(startedAt) && now.getTime() - startedAt > staleMs) return true;
-    }
-    return now.getTime() - info.mtimeMs > staleMs;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "ENOENT";
-  }
+  return agedOut;
 }
 
 const BACKUP_LOCK_FILENAME = ".paperclip-backup.lock";
 const BACKUP_LOCK_STALE_MS = 24 * 60 * 60 * 1000;
+const BACKUP_TEMP_FILE_PREFIX = ".paperclip-backup-tmp-";
+const BACKUP_TEMP_STALE_MS = BACKUP_LOCK_STALE_MS;
+
+async function removeObservedStaleLock(
+  lockPath: string,
+  observed: ObservedBackupLock,
+): Promise<"removed" | "changed" | "gone"> {
+  // Never unlink the shared lock path blindly: move the exact observed file
+  // aside first, verify its inode/token, and only then delete it.
+  const quarantinePath = `${lockPath}.stale-${process.pid}-${randomUUID()}`;
+  try {
+    await rename(lockPath, quarantinePath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return "gone";
+    throw error;
+  }
+  let info;
+  try {
+    info = await lstat(quarantinePath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return "gone";
+    throw error;
+  }
+  let raw: string;
+  try {
+    raw = await readFile(quarantinePath, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return "gone";
+    throw error;
+  }
+  const record = parseBackupLockRecord(raw);
+  const same = !info.isSymbolicLink()
+    && info.isFile()
+    && info.dev === observed.dev
+    && info.ino === observed.ino
+    && (record?.token ?? null) === (observed.record?.token ?? null);
+  if (same) {
+    await unlink(quarantinePath).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+    });
+    return "removed";
+  }
+
+  // We raced with a fresh lock acquisition and moved a new lock. Restore it
+  // without overwriting another contender's lock.
+  try {
+    await link(quarantinePath, lockPath);
+    await unlink(quarantinePath).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+    });
+    return "changed";
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+      throw new DatabaseBackupLockError(
+        "Database backup lock changed while reclaiming a stale lock; retry",
+        lockPath,
+      );
+    }
+    throw error;
+  }
+}
+
+async function cleanupStaleBackupTempFiles(backupDir: string, now: Date): Promise<void> {
+  let names: string[];
+  try {
+    names = await readdir(backupDir);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw error;
+  }
+  for (const name of names) {
+    if (!name.startsWith(BACKUP_TEMP_FILE_PREFIX)) continue;
+    if (!name.endsWith(".sql") && !name.endsWith(".sql.gz")) continue;
+    const fullPath = resolve(backupDir, name);
+    try {
+      const info = await lstat(fullPath);
+      if (info.isSymbolicLink() || !info.isFile()) continue;
+      if (now.getTime() - info.mtimeMs <= BACKUP_TEMP_STALE_MS) continue;
+      await unlink(fullPath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+        // Best-effort cleanup must not fail the backup; a permanently stuck
+        // orphan will be reported by the normal directory inspection.
+      }
+    }
+  }
+}
 
 /**
  * Cross-process backup lock inside the backup directory. A backup holds this
  * lock from before creating temporary files through the prune step. The lock
- * is removed only if its random token still matches the caller.
+ * is moved to a unique quarantine name and verified by inode/token before
+ * removal, so a concurrent contender can never unlink a newly acquired lock.
  */
 export async function acquireDatabaseBackupLock(
   backupDir: string,
@@ -376,66 +551,103 @@ export async function acquireDatabaseBackupLock(
   await mkdir(directory, { recursive: true });
   const lockPath = resolve(directory, BACKUP_LOCK_FILENAME);
   const token = randomUUID();
+  const bootId = await readLinuxBootId();
+  const processStartTime = await readLinuxProcessStartTime(process.pid);
   const record: BackupLockRecord = {
     version: 1,
     pid: process.pid,
     hostname: hostname(),
     token,
     startedAt: (options.now ?? new Date()).toISOString(),
+    ...(bootId ? { bootId } : {}),
+    ...(processStartTime ? { processStartTime } : {}),
   };
   const payload = JSON.stringify(record);
   const staleMs = options.staleMs ?? BACKUP_LOCK_STALE_MS;
   let staleRemovalAttempted = false;
 
-  for (let attempt = 0; attempt < 3; attempt += 1) {
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    let handle: Awaited<ReturnType<typeof open>>;
     try {
-      const handle = await open(
+      handle = await open(
         lockPath,
         constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
         0o600,
       );
-      try {
-        await handle.writeFile(payload, "utf8");
-        await handle.sync();
-      } finally {
-        await handle.close();
-      }
-      await syncDirectory(directory).catch(() => {});
-      return {
-        lockPath,
-        release: async () => {
-          try {
-            const current = parseBackupLockRecord(await readFile(lockPath, "utf8"));
-            if (current?.token !== token) return;
-            await unlink(lockPath);
-            await syncDirectory(directory).catch(() => {});
-          } catch {
-            // Best-effort release: an absent or unreadable lock cannot be
-            // proven to be ours, and release must not mask the backup result.
-          }
-        },
-      };
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
       const now = options.now ?? new Date();
-      if (!staleRemovalAttempted && await isBackupLockStale(lockPath, now, staleMs)) {
+      const observed = await observeBackupLock(lockPath);
+      if (!observed) continue;
+      if (!staleRemovalAttempted && await isBackupLockStale(observed, now, staleMs)) {
         staleRemovalAttempted = true;
-        await unlink(lockPath).catch((unlinkError: NodeJS.ErrnoException) => {
-          if (unlinkError.code !== "ENOENT") throw unlinkError;
-        });
+        await removeObservedStaleLock(lockPath, observed);
         continue;
       }
-      let owner: BackupLockRecord | null = null;
-      try {
-        owner = parseBackupLockRecord(await readFile(lockPath, "utf8"));
-      } catch {
-        // An unreadable lock is reported as held.
-      }
+      const owner = observed.record;
       const ownerLabel = owner
         ? ` (pid ${owner.pid} on ${owner.hostname}, started ${owner.startedAt})`
         : "";
       throw new DatabaseBackupLockError(`Database backup lock is already held${ownerLabel}`, lockPath);
     }
+
+    let created: { dev: number; ino: number; isFile(): boolean; isSymbolicLink(): boolean } | null = null;
+    try {
+      created = await handle.stat();
+      await handle.writeFile(payload, "utf8");
+      await handle.sync();
+      await handle.close();
+    } catch (error) {
+      await handle.close().catch(() => {});
+      if (created && created.isFile() && !created.isSymbolicLink()) {
+        try {
+          const current = await lstat(lockPath);
+          if (current.dev === created.dev && current.ino === created.ino) {
+            await unlink(lockPath);
+          }
+        } catch {
+          // Preserve the original lock-initialization failure.
+        }
+      }
+      throw error;
+    }
+
+    await syncDirectory(directory).catch(() => {});
+    return {
+      lockPath,
+      release: async () => {
+        try {
+          const observed = await observeBackupLock(lockPath);
+          if (!observed || observed.record?.token !== token) return;
+          const quarantinePath = `${lockPath}.release-${process.pid}-${randomUUID()}`;
+          try {
+            await rename(lockPath, quarantinePath);
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+            throw error;
+          }
+          const info = await lstat(quarantinePath);
+          const current = parseBackupLockRecord(await readFile(quarantinePath, "utf8"));
+          if (info.dev === observed.dev && info.ino === observed.ino && current?.token === token) {
+            await unlink(quarantinePath).catch((error: NodeJS.ErrnoException) => {
+              if (error.code !== "ENOENT") throw error;
+            });
+          } else {
+            try {
+              await link(quarantinePath, lockPath);
+              await unlink(quarantinePath).catch(() => {});
+            } catch {
+              // Best-effort restore; an absent or unreadable lock cannot be
+              // proven to be ours, and release must not mask the backup result.
+            }
+          }
+          await syncDirectory(directory).catch(() => {});
+        } catch {
+          // Best-effort release: an absent or unreadable lock cannot be
+          // proven to be ours, and release must not mask the backup result.
+        }
+      },
+    };
   }
   throw new DatabaseBackupLockError("Could not acquire database backup lock", lockPath);
 }
@@ -658,9 +870,37 @@ export async function planDatabaseBackupPrune(
     }
   }
   const verifiedPath = options.verifiedBackupFile ? resolve(options.verifiedBackupFile) : null;
-  if (verifiedPath) {
-    pinnedLatest = entries.find((entry) => entry.path === verifiedPath) ?? null;
-    if (!pinnedLatest) warnings.push(`verified_backup_not_in_directory:${basename(verifiedPath)}`);
+  const verifiedIndex = verifiedPath
+    ? entries.findIndex((entry) => entry.path === verifiedPath)
+    : -1;
+  if (verifiedPath && verifiedIndex < 0) {
+    warnings.push(`verified_backup_not_in_directory:${basename(verifiedPath)}`);
+  }
+  if (verifiedIndex === 0) {
+    pinnedLatest = entries[0]!;
+  } else if (verifiedIndex > 0) {
+    // The caller-verified file is not the newest entry (clock skew, a newer
+    // external file, or a corrupt newer archive). Verify newer entries first;
+    // a newer healthy copy becomes the pin, while a newer failure must block
+    // pruning even though verifiedBackupFile itself is healthy.
+    let sawUnhealthyNewer = false;
+    for (let index = 0; index < verifiedIndex; index += 1) {
+      const entry = entries[index]!;
+      try {
+        await verifyDatabaseBackupArchive(entry.path);
+        pinnedLatest = entry;
+        break;
+      } catch (error) {
+        sawUnhealthyNewer = true;
+        warnings.push(
+          `archive_invalid:${entry.name}:${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
+    if (!pinnedLatest) {
+      pinnedLatest = entries[verifiedIndex]!;
+      if (sawUnhealthyNewer) blockedReason = "newest_backup_failed_verification";
+    }
   }
 
   if (!pinnedLatest && entries.length > 0) {
@@ -855,16 +1095,17 @@ async function applyPlannedBackupDeletions(
 ): Promise<{ prunedCount: number; prunedBytes: number }> {
   if (plan.delete.length === 0) return { prunedCount: 0, prunedBytes: 0 };
 
-  // Revalidate every path before deleting anything. If the directory changed
-  // after planning (or a file was replaced), abort with zero deletions.
-  for (const entry of plan.delete) {
+  const assertCandidateUnchanged = async (entry: BackupPruneEntry) => {
     let current;
     try {
       current = await lstat(entry.path);
     } catch (error) {
-      throw new BackupPruneConflictError(
-        `Backup prune candidate disappeared before deletion: ${entry.name}`,
-      );
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        throw new BackupPruneConflictError(
+          `Backup prune candidate disappeared before deletion: ${entry.name}`,
+        );
+      }
+      throw error;
     }
     if (
       current.isSymbolicLink()
@@ -878,11 +1119,20 @@ async function applyPlannedBackupDeletions(
         `Backup prune candidate changed before deletion: ${entry.name}`,
       );
     }
+  };
+
+  // Revalidate every path before deleting anything. If the directory changed
+  // after planning (or a file was replaced), abort with zero deletions.
+  for (const entry of plan.delete) {
+    await assertCandidateUnchanged(entry);
   }
 
   let prunedCount = 0;
   let prunedBytes = 0;
   for (const entry of plan.delete) {
+    // Revalidate each candidate again immediately before its unlink; the
+    // process lock does not protect against a non-cooperating writer.
+    await assertCandidateUnchanged(entry);
     try {
       await unlink(entry.path);
       prunedCount += 1;
@@ -899,6 +1149,9 @@ async function executeBackupPrunePlan(
   options: PlanDatabaseBackupPruneOptions,
   onPlan?: (plan: BackupPrunePlan) => void | Promise<void>,
 ): Promise<PruneDatabaseBackupsResult> {
+  if (!options.dryRun) {
+    await cleanupStaleBackupTempFiles(resolve(options.backupDir), options.now ?? new Date());
+  }
   const plan = await planDatabaseBackupPrune(options);
   await onPlan?.(plan);
   if (options.dryRun || plan.blockedReason) {

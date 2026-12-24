@@ -82,7 +82,9 @@ function findLatestBackup(backupDir: string, nowMs: number) {
   if (!existsSync(backupDir)) return null;
 
   const candidates = readdirSync(backupDir)
-    .filter((name) => name.endsWith(".sql.gz"))
+    // Hidden files are in-progress/orphaned backups and must not masquerade
+    // as the latest healthy backup in /api/health.
+    .filter((name) => !name.startsWith(".") && name.endsWith(".sql.gz"))
     .map((name) => {
       const fullPath = join(backupDir, name);
       const stat = statSync(fullPath);

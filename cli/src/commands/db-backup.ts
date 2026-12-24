@@ -92,7 +92,7 @@ export async function dbBackupCommand(opts: DbBackupOptions): Promise<void> {
   const backupDir = resolveBackupDir(configuredDir);
   const retentionDays = normalizeRetentionDays(
     opts.retentionDays,
-    config?.database.backup.retentionDays ?? 30,
+    opts.prunePreview ? 7 : (config?.database.backup.retentionDays ?? 30),
   );
   const hourlyHours = normalizeHourlyHours(opts.hourlyHours);
   const filenamePrefix = opts.filenamePrefix?.trim() || "paperclip";
@@ -102,6 +102,11 @@ export async function dbBackupCommand(opts: DbBackupOptions): Promise<void> {
   p.log.message(pc.dim(`Config: ${configPath}`));
   p.log.message(pc.dim(`Backup dir: ${backupDir}`));
   p.log.message(pc.dim(`Retention: ${retentionDays} day(s)`));
+  if (opts.prunePreview && opts.retentionDays === undefined) {
+    p.log.message(pc.dim(
+      "Preview uses the server default daily retention (7); pass --retention-days to match a customized board setting.",
+    ));
+  }
 
   if (opts.prunePreview) {
     const plan = await planDatabaseBackupPrune({
