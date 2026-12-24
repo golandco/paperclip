@@ -1,5 +1,10 @@
 import { existsSync } from "node:fs";
-import { formatDatabaseBackupResult, runDatabaseBackup, type BackupRetentionPolicy } from "@paperclipai/db";
+import {
+  DatabaseBackupLockError,
+  formatDatabaseBackupResult,
+  runDatabaseBackup,
+  type BackupRetentionPolicy,
+} from "@paperclipai/db";
 import { conflict } from "../errors.js";
 import type { InstanceDatabaseBackupRunResult, InstanceDatabaseBackupTrigger } from "../routes/instance-database-backups.js";
 import { beginIdleTrackedWork } from "./task-admission.js";
@@ -47,6 +52,32 @@ export function createDatabaseBackupOwner(options: {
         retention,
         filenamePrefix: "paperclip",
         verifyBeforePrune: verifyCheckpoint ? verifyIdleDatabaseBackup : undefined,
+        onPrunePlan: (plan) => {
+          options.logger.info(
+            {
+              event: "database_backup.prune_plan",
+              dryRun: plan.dryRun,
+              blockedReason: plan.blockedReason,
+              pinnedLatestHealthy: plan.pinnedLatestHealthy,
+              retention: plan.retention,
+              hourlyRetentionHours: plan.hourlyRetentionHours,
+              timeZone: plan.timeZone,
+              keepCount: plan.keepCount,
+              keepBytes: plan.keepBytes,
+              deleteCount: plan.deleteCount,
+              deleteBytes: plan.deleteBytes,
+              delete: plan.delete.map((entry) => ({
+                name: entry.name,
+                sizeBytes: entry.sizeBytes,
+                mtime: entry.mtime,
+                tier: entry.tier,
+                reason: entry.reason,
+              })),
+              warnings: plan.warnings,
+            },
+            "Database backup prune plan",
+          );
+        },
       });
       if (verifyCheckpoint) {
         if (trigger !== "idle") await clearIdleBackupWakeRequired(options.backupDir);
@@ -75,6 +106,13 @@ export function createDatabaseBackupOwner(options: {
       );
       return response;
     } catch (err) {
+      if (err instanceof DatabaseBackupLockError) {
+        options.logger.warn(
+          `${label} database backup skipped because another backup holds the lock: ${err.message}`,
+        );
+        if (trigger === "manual") throw conflict(err.message);
+        return null;
+      }
       options.logger.error({ err, backupDir: options.backupDir, trigger }, `${label} database backup failed`);
       throw err;
     } finally {
