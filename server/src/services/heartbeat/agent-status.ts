@@ -3,6 +3,7 @@ import { notifyAttentionRetentionWork } from "../retention-work-notifications.js
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { agents, heartbeatRuns, type Db } from "@paperclipai/db";
 import { and, asc, desc, eq, lte, sql } from "drizzle-orm";
+import { isUuidLike } from "@paperclipai/shared";
 import { trackAgentFirstHeartbeat } from "@paperclipai/shared/telemetry";
 import { getTelemetryClient } from "../../telemetry.js";
 import { resolveTelemetryPerson, withTelemetryActor } from "../../telemetry-company-scope.js";
@@ -41,9 +42,16 @@ function publishStatus(agent: typeof agents.$inferSelect, outcome: string) {
 }
 
 export function settledAgentWorkCondition(liveRunIds: ReadonlySet<string>, now: Date) {
-  const localRuns = liveRunIds.size > 0
+  // The in-memory process registry also tracks non-run child processes such as
+  // OpenCode model discovery probes (`opencode-models-<timestamp>-<rand>`).
+  // Only canonical heartbeat run UUIDs may cross the SQL `::uuid` boundary;
+  // probe keys stay fenced by their own process lifecycle, not this query.
+  const localHeartbeatRunIds = [...new Set(
+    [...liveRunIds].filter((id): id is string => typeof id === "string" && isUuidLike(id)).map(id => id.trim()),
+  )];
+  const localRuns = localHeartbeatRunIds.length > 0
     ? sql`AND NOT EXISTS (SELECT 1 FROM heartbeat_runs r
-        WHERE r.id IN (${sql.join([...liveRunIds].map(id => sql`${id}::uuid`), sql`, `)})
+        WHERE r.id IN (${sql.join(localHeartbeatRunIds.map(id => sql`${id}::uuid`), sql`, `)})
           AND r.company_id = ${agents.companyId} AND r.agent_id = ${agents.id})`
     : sql``;
   return sql`NOT EXISTS (SELECT 1 FROM heartbeat_runs r
